@@ -66,13 +66,168 @@ pub fn now_iso() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// Default naming pattern: `<Game>_<date>_<time>_<kind>` (e.g. `Valorant_2026-12-31_21-14-08_clip15`).
+pub const DEFAULT_FILENAME_FORMAT: &str = "{game}_{date}_{time}_{kind}";
+
+/// Tokens accepted in a file name format, in the order shown in the UI.
+pub const FILENAME_TOKENS: [&str; 5] = ["{game}", "{date}", "{time}", "{timestamp}", "{kind}"];
+
+/// Leaves room for a `_999.mp4.meta.json` suffix inside Windows' 255-character name limit.
+const MAX_BASE_NAME_CHARS: usize = 120;
+
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Kind labels are internal (`clip15`, `recording`), but never let one put a path
+/// separator or reserved character into a file name.
+fn sanitize_kind(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    if out.is_empty() {
+        "clip".into()
+    } else {
+        out
+    }
+}
+
+fn expand_filename_pattern(
+    pattern: &str,
+    game: &str,
+    kind: &str,
+    at: &chrono::DateTime<Local>,
+) -> String {
+    let game = sanitize_game(game);
+    let kind = sanitize_kind(kind);
+    let date = at.format("%Y-%m-%d").to_string();
+    let time = at.format("%H-%M-%S").to_string();
+    let mut out = String::with_capacity(pattern.len() + 40);
+    let mut rest = pattern;
+    while let Some(pos) = rest.find('{') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(close) = tail.find('}') else {
+            out.push_str(tail);
+            rest = "";
+            break;
+        };
+        match &tail[..=close] {
+            "{game}" => out.push_str(&game),
+            "{date}" => out.push_str(&date),
+            "{time}" => out.push_str(&time),
+            "{timestamp}" => {
+                out.push_str(&date);
+                out.push('_');
+                out.push_str(&time);
+            }
+            "{kind}" => out.push_str(&kind),
+            other => out.push_str(other),
+        }
+        rest = &tail[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rules Windows applies to a file name that a pattern alone cannot guarantee:
+/// length, trailing dots/spaces (silently stripped by the filesystem), reserved
+/// device names, and emptiness.
+fn validate_base_name(base: &str) -> Result<(), String> {
+    if base.is_empty() {
+        return Err("File name is empty.".into());
+    }
+    if base.chars().count() > MAX_BASE_NAME_CHARS {
+        return Err(format!(
+            "File name is too long ({} characters, limit {MAX_BASE_NAME_CHARS}).",
+            base.chars().count()
+        ));
+    }
+    if base.ends_with('.') || base.ends_with(' ') {
+        return Err("File name cannot end with a dot or a space.".into());
+    }
+    let stem = base.split('.').next().unwrap_or(base).trim().to_ascii_uppercase();
+    if RESERVED_NAMES.contains(&stem.as_str()) {
+        return Err(format!("'{stem}' is a reserved Windows device name."));
+    }
+    Ok(())
+}
+
+/// Check a filename pattern before it can reach the disk. The message is shown
+/// verbatim next to the field in Settings and the setup wizard.
+pub fn validate_filename_format(pattern: &str) -> Result<(), String> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Err("File name format cannot be empty.".into());
+    }
+    if pattern.chars().count() > MAX_BASE_NAME_CHARS {
+        return Err(format!("Keep the format under {MAX_BASE_NAME_CHARS} characters."));
+    }
+    let mut rest = pattern;
+    while let Some(pos) = rest.find(['{', '}']) {
+        let tail = &rest[pos..];
+        let ch = tail.chars().next().unwrap_or('}');
+        if ch == '}' {
+            return Err("Unmatched '}' — tokens look like {game} or {date}.".into());
+        }
+        let Some(close) = tail.find('}') else {
+            return Err("Unclosed '{' — tokens look like {game} or {date}.".into());
+        };
+        let token = &tail[..=close];
+        if !FILENAME_TOKENS.contains(&token) {
+            return Err(format!(
+                "Unknown token {token}. Use {{game}}, {{date}}, {{time}}, {{timestamp}} or {{kind}}."
+            ));
+        }
+        rest = &tail[close + 1..];
+    }
+    for ch in pattern.chars() {
+        if ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            return Err(format!("'{ch}' cannot be used in a Windows file name."));
+        }
+    }
+    let sample_at = Local::now();
+    for kind in ["clip15", "recording"] {
+        let sample = expand_filename_pattern(pattern, "Desktop", kind, &sample_at);
+        validate_base_name(&sample)?;
+    }
+    Ok(())
+}
+
+/// Expand a pattern into the base name used for the MP4 (no extension, no folder).
+/// An invalid pattern never reaches the disk: it falls back to the default here
+/// as well as in `Config::normalize`.
+pub fn format_base_name(
+    pattern: &str,
+    game: &str,
+    kind: &str,
+    at: chrono::DateTime<Local>,
+) -> String {
+    let chosen = if validate_filename_format(pattern).is_ok() {
+        pattern.trim()
+    } else {
+        DEFAULT_FILENAME_FORMAT
+    };
+    let expanded = expand_filename_pattern(chosen, game, kind, &at);
+    let trimmed = expanded.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        expand_filename_pattern(DEFAULT_FILENAME_FORMAT, game, kind, &at)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Base name for a save happening right now, using the user's configured pattern.
+pub fn base_name_for(pattern: &str, game: &str, kind: &str) -> String {
+    format_base_name(pattern, game, kind, Local::now())
+}
+
+/// Default-pattern base name. Kept for the self-test and previews that want the
+/// stock shape regardless of config.
 pub fn build_base_name(game: &str, kind: &str) -> String {
-    format!(
-        "{}_{}_{}",
-        sanitize_game(game),
-        Local::now().format("%Y-%m-%d_%H-%M-%S"),
-        kind
-    )
+    base_name_for(DEFAULT_FILENAME_FORMAT, game, kind)
 }
 
 /// Clip duration encoded in a saved kind: `clip<N>` → Some(N).
@@ -355,4 +510,87 @@ fn run_remux_inner(job: RemuxJob) -> Result<ClipMeta, String> {
 /// Approximate number of 48 kHz stereo frames for a duration in seconds.
 pub fn audio_frames_for(duration: f64) -> usize {
     (duration * crate::audio::SAMPLE_RATE as f64).round().max(0.0) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn fixed() -> chrono::DateTime<Local> {
+        Local
+            .with_ymd_and_hms(2026, 12, 31, 21, 14, 8)
+            .single()
+            .expect("fixed local time")
+    }
+
+    #[test]
+    fn default_pattern_matches_stock_name() {
+        let base = format_base_name(DEFAULT_FILENAME_FORMAT, "Valorant", "clip15", fixed());
+        assert_eq!(base, "Valorant_2026-12-31_21-14-08_clip15");
+    }
+
+    #[test]
+    fn tokens_expand_individually() {
+        let at = fixed();
+        assert_eq!(format_base_name("{game}", "Tom Clancy's: Siege?", "clip15", at), "Tom-Clancy-s-Siege");
+        assert_eq!(format_base_name("{date}", "Valorant", "clip15", at), "2026-12-31");
+        assert_eq!(format_base_name("{time}", "Valorant", "clip15", at), "21-14-08");
+        assert_eq!(format_base_name("{timestamp}", "Valorant", "clip15", at), "2026-12-31_21-14-08");
+        assert_eq!(format_base_name("{kind}", "Valorant", "recording", at), "recording");
+        assert_eq!(format_base_name("Clips-{date}-{game}-{kind}", "Apex Legends", "clip60", at), "Clips-2026-12-31-Apex-Legends-clip60");
+        assert_eq!(format_base_name("  {game}-{kind}  ", "Valorant", "clip15", at), "Valorant-clip15");
+        assert_eq!(format_base_name("{game}", "Valorant", "clip15", at), "Valorant");
+    }
+
+    #[test]
+    fn invalid_patterns_are_rejected_with_reasons() {
+        for bad in [
+            "",
+            "   ",
+            "{game}_{foo}",
+            "{game",
+            "game}",
+            "a/b_{kind}",
+            "a:b_{kind}",
+            "clip_{kind}.",
+            "CON",
+        ] {
+            assert!(validate_filename_format(bad).is_err(), "expected rejection for {bad:?}");
+        }
+        // {game} alone is fine once the expanded name is nonempty: it starts as "Desktop".
+        assert!(validate_filename_format("{game}").is_ok());
+        // A plain literal without tokens is allowed too (e.g. "myclip").
+        assert!(validate_filename_format("myclip").is_ok());
+        assert_eq!(format_base_name("myclip", "Valorant", "clip15", fixed()), "myclip");
+        // A valid pattern with surrounding whitespace is accepted and trimmed at save time.
+        assert!(validate_filename_format("  {game}_{kind}  ").is_ok());
+    }
+
+    #[test]
+    fn formats_that_expand_to_empty_or_reserved_are_rejected() {
+        // A literal dot at the end is stripped by Windows, so reject it.
+        assert!(validate_filename_format("{kind}.").is_err());
+        // Too many tokens run past the limit.
+        let long = "{timestamp}_".repeat(12);
+        assert!(validate_filename_format(&long).is_err());
+        // A reserved stem in front of a token is still reserved only when the whole stem matches.
+        assert!(validate_filename_format("CON_{kind}").is_ok());
+    }
+
+    #[test]
+    fn bad_patterns_fall_back_to_default_for_real_saves() {
+        let at = fixed();
+        assert_eq!(
+            format_base_name("{nope}", "Valorant", "clip15", at),
+            "Valorant_2026-12-31_21-14-08_clip15"
+        );
+        let now_name = base_name_for("{game}-{kind}", "Valorant", "clip15");
+        assert!(now_name.starts_with("Valorant-clip15"));
+    }
+
+    #[test]
+    fn default_constant_is_valid() {
+        assert!(validate_filename_format(DEFAULT_FILENAME_FORMAT).is_ok());
+    }
 }

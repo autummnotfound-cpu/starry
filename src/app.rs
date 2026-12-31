@@ -17,9 +17,10 @@ use eframe::egui::{
 use crate::audio::{AudioService, AudioStatus};
 use crate::capture::{spawn_probe, Capture, ProbeState, Segment};
 use crate::clips::{
-    audio_frames_for, build_base_name, create_staging, delete_clip, format_duration, format_size,
-    kind_label, kind_secs, now_iso, scan_library, stage_into, stage_segments, ClipEntry, ClipMeta,
-    RemuxJob, Staged,
+    audio_frames_for, base_name_for, create_staging, delete_clip, format_base_name,
+    format_duration, format_size, kind_label, kind_secs, now_iso, scan_library, stage_into,
+    stage_segments, validate_filename_format, ClipEntry, ClipMeta, RemuxJob, Staged,
+    DEFAULT_FILENAME_FORMAT,
 };
 use crate::config::{
     default_clips_dir, local_dir, ClipSlot, Config, CLIP_COUNT, MAX_CLIP_SECS, MIN_CLIP_SECS,
@@ -100,6 +101,7 @@ struct Wizard {
     step: usize,
     monitor: u32,
     clips_dir: String,
+    filename_format: String,
     clips: [ClipSlot; CLIP_COUNT],
     long_hotkey: String,
     error: Option<String>,
@@ -111,6 +113,7 @@ impl Wizard {
             step: 0,
             monitor: cfg.monitor,
             clips_dir: cfg.clips_dir.clone(),
+            filename_format: cfg.filename_format.clone(),
             clips: cfg.clips.clone(),
             long_hotkey: cfg.long_hotkey.clone(),
             error: None,
@@ -636,7 +639,7 @@ impl StarryApp {
             }
         };
         let game = foreground_game_label();
-        let base = build_base_name(&game, kind);
+        let base = base_name_for(&self.cfg.filename_format, &game, kind);
         let job = RemuxJob {
             ffmpeg,
             staging: staged,
@@ -805,7 +808,7 @@ impl StarryApp {
             audio_path: Some(audio_path),
         };
         let duration = stop_time - rec.start_time;
-        let base = build_base_name(&rec.game, "recording");
+        let base = base_name_for(&self.cfg.filename_format, &rec.game, "recording");
         let job = RemuxJob {
             ffmpeg,
             staging: staged,
@@ -842,6 +845,11 @@ impl StarryApp {
             self.notice(NoticeKind::Error, "Clips folder cannot be empty.");
             return;
         }
+        if let Err(e) = validate_filename_format(&self.cfg.filename_format) {
+            self.notice(NoticeKind::Error, format!("File name format: {e}"));
+            return;
+        }
+        self.cfg.filename_format = self.cfg.filename_format.trim().to_string();
         if self.recording.is_some() {
             self.notice(
                 NoticeKind::Error,
@@ -931,6 +939,8 @@ impl StarryApp {
         if dir_text.is_empty() {
             return Err("Choose a clips folder.".into());
         }
+        validate_filename_format(&w.filename_format)
+            .map_err(|e| format!("File name format: {e}"))?;
         for (i, slot) in w.clips.iter().enumerate() {
             validate_chord(&slot.hotkey).map_err(|e| format!("Clip {} hotkey: {e}", i + 1))?;
         }
@@ -943,6 +953,7 @@ impl StarryApp {
         }
         draft.monitor = w.monitor.min(monitor_count().saturating_sub(1));
         draft.clips_dir = dir_text;
+        draft.filename_format = w.filename_format.trim().to_string();
         draft.setup_complete = true;
         for slot in draft.clips.iter_mut() {
             slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
@@ -1864,6 +1875,49 @@ impl StarryApp {
                     .size(12.0)
                     .color(MUTED),
             );
+        });
+        ui.add_space(10.0);
+
+        // File names
+        card(ui, |ui| {
+            section_title(ui, "File names");
+            ui.add(
+                egui::Label::new(
+                    RichText::new("How Starry names every saved MP4. Tokens: {game}, {date}, {time}, {timestamp}, {kind} — {kind} is clip<N> for a clip and recording for a long recording. The .mp4 and .mp4.meta.json extensions are added automatically.")
+                        .size(12.0)
+                        .color(MUTED),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg.filename_format)
+                    .desired_width(ui.available_width())
+                    .hint_text(DEFAULT_FILENAME_FORMAT),
+            );
+            ui.add_space(5.0);
+            match validate_filename_format(&self.cfg.filename_format) {
+                Ok(()) => {
+                    let ex = format!(
+                        "{}.mp4",
+                        base_name_for(&self.cfg.filename_format, "Valorant", "clip15")
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Example").size(12.0).color(MUTED));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(ex)
+                                    .font(FontId::new(12.2, FontFamily::Monospace))
+                                    .color(TEAL),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).size(12.0).color(RED));
+                }
+            }
         });
         ui.add_space(10.0);
 
@@ -3543,6 +3597,7 @@ fn wizard_capture(
 }
 
 fn preview_row(ui: &mut egui::Ui, badge: &str, name: &str, note: &str, tone: Color32) {
+    let row_w = ui.available_width();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), egui::Sense::hover());
@@ -3560,13 +3615,26 @@ fn preview_row(ui: &mut egui::Ui, badge: &str, name: &str, note: &str, tone: Col
             FontId::new(10.0, semibold_family()),
             lighten(tone, 72),
         );
-        ui.label(
-            RichText::new(name)
-                .font(FontId::new(12.2, FontFamily::Monospace))
-                .color(TEXT),
+        // Custom name formats can be long; give the note a fixed right slot and
+        // let the file name truncate instead of pushing the note off the row.
+        let note_w = 128.0;
+        let name_w = (row_w - 44.0 - 3.0 * 10.0 - note_w).max(60.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(name_w, 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(name)
+                            .font(FontId::new(12.2, FontFamily::Monospace))
+                            .color(TEXT),
+                    )
+                    .truncate(),
+                );
+            },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(note).size(11.3).color(DIM));
+            ui.add(egui::Label::new(RichText::new(note).size(11.3).color(DIM)).truncate());
         });
     });
 }
@@ -3578,7 +3646,7 @@ fn wizard_folder(
     browse: &mut bool,
     use_default: &mut bool,
 ) {
-    ui.label(label_semibold(22.0, TEXT, "Clips folder"));
+    ui.label(label_semibold(22.0, TEXT, "Clips folder and file names"));
     ui.add_space(6.0);
     ui.add(
         egui::Label::new(
@@ -3590,7 +3658,7 @@ fn wizard_folder(
         )
         .wrap(),
     );
-    ui.add_space(16.0);
+    ui.add_space(12.0);
     let field_w = (inner_w - 116.0).max(120.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -3604,53 +3672,74 @@ fn wizard_folder(
             *browse = true;
         }
     });
-    ui.add_space(6.0);
-    if button_ex(ui, "Use the default folder", Btn::Subtle, true, 0.0, 28.0).clicked() {
+    ui.add_space(4.0);
+    if button_ex(ui, "Use the default folder", Btn::Subtle, true, 0.0, 26.0).clicked() {
         *use_default = true;
     }
-    ui.add_space(12.0);
+    ui.add_space(8.0);
+    let fmt_check = validate_filename_format(&w.filename_format);
+    ui.label(label_semibold(12.5, TEXT, "File name format"));
+    ui.add_space(4.0);
+    ui.add(
+        egui::TextEdit::singleline(&mut w.filename_format)
+            .desired_width(inner_w)
+            .margin(Margin::symmetric(12, 9))
+            .font(FontId::new(13.0, FontFamily::Proportional))
+            .hint_text(DEFAULT_FILENAME_FORMAT),
+    );
+    ui.add_space(4.0);
+    match &fmt_check {
+        Ok(()) => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Tokens: {game} · {date} · {time} · {timestamp} · {kind} — {kind} is clip<N> or recording.",
+                    )
+                    .size(11.5)
+                    .color(MUTED),
+                )
+                .wrap(),
+            );
+        }
+        Err(e) => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{e} The preview shows the default format until this is fixed."))
+                        .size(11.5)
+                        .color(AMBER),
+                )
+                .wrap(),
+            );
+        }
+    }
+    ui.add_space(8.0);
+    let preview_at = chrono::Local::now();
+    let preview_fmt = if fmt_check.is_ok() {
+        w.filename_format.trim()
+    } else {
+        DEFAULT_FILENAME_FORMAT
+    };
+    let clip_name = format!(
+        "{}.mp4",
+        format_base_name(preview_fmt, "Valorant", "clip15", preview_at)
+    );
+    let rec_name = format!(
+        "{}.mp4",
+        format_base_name(preview_fmt, "Valorant", "recording", preview_at)
+    );
     Frame::new()
         .fill(Color32::from_rgb(10, 16, 33))
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            ui.set_min_width((inner_w - 30.0).max(100.0));
+            ui.set_min_width((inner_w - 26.0).max(100.0));
             ui.spacing_mut().item_spacing.y = 7.0;
-            ui.label(label_semibold(10.5, DIM, "FOLDER PREVIEW"));
-            preview_row(
-                ui,
-                "MP4",
-                "Valorant_2026-12-31_21-14-08_clip15.mp4",
-                "Plays anywhere",
-                RED,
-            );
-            preview_row(
-                ui,
-                "JSON",
-                "Valorant_2026-12-31_21-14-08_clip15.mp4.meta.json",
-                "Clip details for the library",
-                ACCENT,
-            );
-            preview_row(
-                ui,
-                "TMP",
-                ".staging",
-                "Only while a clip is being finished",
-                DIM,
-            );
+            ui.label(label_semibold(10.5, DIM, "FILE NAME PREVIEW"));
+            preview_row(ui, "MP4", &clip_name, "15 s clip + sidecar", RED);
+            preview_row(ui, "REC", &rec_name, "Long recording", AMBER);
+            preview_row(ui, "TMP", ".staging", "Auto-cleaned", DIM);
         });
-    ui.add_space(12.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(
-                "Long recordings follow the same naming, with _recording at the end. The .staging subfolder is cleaned up automatically.",
-            )
-            .size(11.8)
-            .color(MUTED),
-        )
-        .wrap(),
-    );
 }
 
 fn summary_tile(ui: &mut egui::Ui, w: f32, label: &str, value: &str, tone: Color32, wrap: bool) {
@@ -4055,7 +4144,19 @@ fn wizard_ready(
         );
     });
     ui.add_space(gap);
-    summary_tile(ui, inner_w, "CLIPS FOLDER", w.clips_dir.trim(), ACCENT, true);
+    let file_example = format!(
+        "{}.mp4",
+        format_base_name(w.filename_format.trim(), "Valorant", "clip15", chrono::Local::now())
+    );
+    let folder_and_names = format!("{}\nFile names: {}", w.clips_dir.trim(), file_example);
+    summary_tile(
+        ui,
+        inner_w,
+        "CLIPS FOLDER & FILE NAMES",
+        &folder_and_names,
+        ACCENT,
+        true,
+    );
     ui.add_space(gap);
     summary_tile(ui, inner_w, "HOTKEYS", &hk_line, VIOLET, true);
     ui.add_space(12.0);

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use crate::audio::{AudioService, AudioStatus};
 use crate::capture::{probe_encoder, Capture, OUTPUT_FPS, OUTPUT_H, OUTPUT_W};
 use crate::clips::{
-    audio_frames_for, build_base_name, create_staging, now_iso, run_remux, scan_library,
-    stage_into, stage_segments, RemuxJob, Staged,
+    audio_frames_for, base_name_for, build_base_name, create_staging, now_iso, run_remux,
+    scan_library, stage_into, stage_segments, RemuxJob, Staged,
 };
 use crate::recording::AudioDumper;
 use crate::winutil::{find_ffmpeg, ResourceSampler, NO_WINDOW};
@@ -412,7 +412,9 @@ pub fn run() -> i32 {
                         list_path,
                         audio_path: Some(stage_dir.join("audio.pcm")),
                     };
-                    let base = build_base_name("Selftest", "recording");
+                    // Exercise a non-default pattern through the whole remux path.
+                    let base = base_name_for("{date}_{game}_{kind}", "Selftest", "recording");
+                    line!("custom pattern base name: {base}");
                     let job = RemuxJob {
                         ffmpeg: ffmpeg.clone(),
                         staging: staged,

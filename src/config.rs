@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::clips::{validate_filename_format, DEFAULT_FILENAME_FORMAT};
 use crate::winutil::{self, Hotkey};
 
 pub const CLIP_COUNT: usize = 3;
@@ -57,6 +58,8 @@ pub struct Config {
     pub ffmpeg_path: Option<String>,
     pub clips: [ClipSlot; CLIP_COUNT],
     pub long_hotkey: String,
+    /// Saved-file name pattern; see `clips::FILENAME_TOKENS`.
+    pub filename_format: String,
 }
 
 impl Default for Config {
@@ -70,6 +73,7 @@ impl Default for Config {
             ffmpeg_path: None,
             clips: default_clip_slots(),
             long_hotkey: DEFAULT_LONG_HOTKEY.into(),
+            filename_format: DEFAULT_FILENAME_FORMAT.into(),
         }
     }
 }
@@ -124,6 +128,10 @@ impl Config {
         }
         self.long_hotkey = winutil::canonical_chord(&self.long_hotkey)
             .unwrap_or_else(|| DEFAULT_LONG_HOTKEY.to_string());
+        self.filename_format = self.filename_format.trim().to_string();
+        if validate_filename_format(&self.filename_format).is_err() {
+            self.filename_format = DEFAULT_FILENAME_FORMAT.to_string();
+        }
 
         // Duplicate chords resolve back to the slot default; if that is taken too, clear it
         // so the UI shows "not set" and the user can rebind instead of a silent dead key.
