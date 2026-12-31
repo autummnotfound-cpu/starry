@@ -1,0 +1,41 @@
+[package]
+name = "starry"
+version = "0.1.0"
+edition = "2021"
+description = "Starry - 1080p60 instant replay clipper"
+license = "MIT"
+
+[[bin]]
+name = "Starry"
+path = "src/main.rs"
+
+[dependencies]
+# glow + bundled fonts only: accesskit, x11/wayland and web-screen-reader
+# features pull extra runtime state and code that a Windows desktop app
+# never uses (accesskit's tree mirrors the whole UI into memory).
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+
+[dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 2
+strip = true
+lto = "thin"
+codegen-units = 4

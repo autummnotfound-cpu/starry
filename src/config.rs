@@ -1,0 +1,207 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::winutil::{self, Hotkey};
+
+pub const CLIP_COUNT: usize = 3;
+pub const MIN_CLIP_SECS: u32 = 5;
+pub const MAX_CLIP_SECS: u32 = 300;
+pub const MIN_KEEP_SECS: usize = 60;
+pub const MAX_KEEP_SECS: usize = 300;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipSlot {
+    pub duration_secs: u32,
+    pub hotkey: String,
+}
+
+impl Default for ClipSlot {
+    fn default() -> Self {
+        Self {
+            duration_secs: 15,
+            hotkey: "F8".into(),
+        }
+    }
+}
+
+pub fn default_clip_slots() -> [ClipSlot; CLIP_COUNT] {
+    [
+        ClipSlot {
+            duration_secs: 15,
+            hotkey: "F8".into(),
+        },
+        ClipSlot {
+            duration_secs: 30,
+            hotkey: "F9".into(),
+        },
+        ClipSlot {
+            duration_secs: 60,
+            hotkey: "F10".into(),
+        },
+    ]
+}
+
+pub const DEFAULT_LONG_HOTKEY: &str = "Ctrl+Shift+R";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub setup_complete: bool,
+    pub clips_dir: String,
+    pub monitor: u32,
+    pub bitrate_mbps: u32,
+    pub keep_segments: usize,
+    pub ffmpeg_path: Option<String>,
+    pub clips: [ClipSlot; CLIP_COUNT],
+    pub long_hotkey: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            setup_complete: false,
+            clips_dir: default_clips_dir().to_string_lossy().to_string(),
+            monitor: 0,
+            bitrate_mbps: 20,
+            keep_segments: 75,
+            ffmpeg_path: None,
+            clips: default_clip_slots(),
+            long_hotkey: DEFAULT_LONG_HOTKEY.into(),
+        }
+    }
+}
+
+pub fn appdata_dir() -> PathBuf {
+    match std::env::var_os("APPDATA") {
+        Some(v) => PathBuf::from(v).join("Starry"),
+        None => home_dir().join("AppData").join("Roaming").join("Starry"),
+    }
+}
+
+pub fn local_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(v) => PathBuf::from(v).join("Starry"),
+        None => home_dir().join("AppData").join("Local").join("Starry"),
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn default_clips_dir() -> PathBuf {
+    home_dir().join("Videos").join("Starry Clips")
+}
+
+pub fn config_path() -> PathBuf {
+    appdata_dir().join("config.json")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let path = config_path();
+        let mut cfg: Self = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        };
+        cfg.normalize();
+        cfg
+    }
+
+    /// Hand-edited or old configs must not put the capture pipeline out of range.
+    pub fn normalize(&mut self) {
+        self.bitrate_mbps = self.bitrate_mbps.clamp(10, 40);
+        let defaults = default_clip_slots();
+        for (i, slot) in self.clips.iter_mut().enumerate() {
+            slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
+            slot.hotkey = winutil::canonical_chord(&slot.hotkey)
+                .unwrap_or_else(|| defaults[i].hotkey.clone());
+        }
+        self.long_hotkey = winutil::canonical_chord(&self.long_hotkey)
+            .unwrap_or_else(|| DEFAULT_LONG_HOTKEY.to_string());
+
+        // Duplicate chords resolve back to the slot default; if that is taken too, clear it
+        // so the UI shows "not set" and the user can rebind instead of a silent dead key.
+        let mut seen: HashSet<String> = HashSet::new();
+        for i in 0..CLIP_COUNT {
+            let current = self.clips[i].hotkey.clone();
+            if current.is_empty() || !seen.insert(current) {
+                let d = defaults[i].hotkey.clone();
+                if seen.insert(d.clone()) {
+                    self.clips[i].hotkey = d;
+                } else {
+                    self.clips[i].hotkey.clear();
+                    seen.remove(&self.clips[i].hotkey);
+                }
+            }
+        }
+        if self.long_hotkey.is_empty() || !seen.insert(self.long_hotkey.clone()) {
+            let d = DEFAULT_LONG_HOTKEY.to_string();
+            if seen.insert(d.clone()) {
+                self.long_hotkey = d;
+            } else {
+                self.long_hotkey.clear();
+            }
+        }
+
+        // Every clip slot must have its full duration buffered on disk.
+        let need = (self.max_clip_secs() as usize).min(MAX_KEEP_SECS);
+        self.keep_segments = self.keep_segments.clamp(MIN_KEEP_SECS, MAX_KEEP_SECS).max(need);
+        if self.clips_dir.trim().is_empty() {
+            self.clips_dir = default_clips_dir().to_string_lossy().to_string();
+        }
+    }
+
+    pub fn max_clip_secs(&self) -> u32 {
+        self.clips
+            .iter()
+            .map(|c| c.duration_secs)
+            .max()
+            .unwrap_or(60)
+            .clamp(MIN_CLIP_SECS, MAX_CLIP_SECS)
+    }
+
+    /// Audio ring length: longest clip plus headroom for the video/audio clock
+    /// difference, kept between 30 s and 315 s.
+    pub fn ring_seconds(&self) -> u64 {
+        ((self.max_clip_secs() as u64) + 10).clamp(30, 315)
+    }
+
+    /// Hotkey action → chord pair for all rebindable actions, in id order.
+    pub fn hotkey_pairs(&self) -> Vec<(Hotkey, String)> {
+        let mut out: Vec<(Hotkey, String)> = self
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Hotkey::Clip(i), s.hotkey.clone()))
+            .collect();
+        out.push((Hotkey::ToggleLong, self.long_hotkey.clone()));
+        out
+    }
+
+    /// First chord that appears on more than one action, if any.
+    pub fn duplicate_hotkey(&self) -> Option<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, chord) in self.hotkey_pairs() {
+            let key = chord.to_ascii_lowercase();
+            if !seen.insert(key) {
+                return Some(chord);
+            }
+        }
+        None
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
+        fs::write(&path, text).map_err(|e| format!("write config: {e}"))
+    }
+}
