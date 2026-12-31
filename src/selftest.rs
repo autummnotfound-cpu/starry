@@ -4,7 +4,6 @@
 //! `%TEMP%\starry-selftest.log` (and stdout when a console is attached).
 
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -17,7 +16,7 @@ use crate::clips::{
     scan_library, stage_into, stage_segments, RemuxJob, Staged,
 };
 use crate::recording::AudioDumper;
-use crate::winutil::{find_ffmpeg, ResourceSampler, NO_WINDOW};
+use crate::platform::{self, find_ffmpeg, ResourceSampler};
 
 const CLIP_SECS: f64 = 4.0;
 const RECORD_SECS: f64 = 4.3;
@@ -76,7 +75,9 @@ fn parse_probe(text: &str) -> ProbeInfo {
 }
 
 fn run_ffprobe(ffprobe: &Path, file: &Path) -> Result<ProbeInfo, String> {
-    let out = Command::new(ffprobe)
+    let mut cmd = Command::new(ffprobe);
+    platform::hide_console(&mut cmd);
+    let out = cmd
         .args([
             "-v",
             "error",
@@ -86,7 +87,6 @@ fn run_ffprobe(ffprobe: &Path, file: &Path) -> Result<ProbeInfo, String> {
             "default=noprint_wrappers=1",
         ])
         .arg(file)
-        .creation_flags(NO_WINDOW)
         .output()
         .map_err(|e| format!("launch ffprobe: {e}"))?;
     if !out.status.success() {
@@ -127,7 +127,10 @@ pub fn run() -> i32 {
 
     // ---------------------------------------------------------- ffmpeg + encoder
     let Some(ffmpeg) = find_ffmpeg(None) else {
-        line!("FAIL: ffmpeg.exe not found (STARRY_FFMPEG / beside exe / PATH)");
+        line!(
+            "FAIL: {} not found (STARRY_FFMPEG / beside exe / PATH)",
+            platform::FFMPEG_EXE
+        );
         let _ = fs::write(&log_path, &log);
         return 1;
     };
@@ -141,7 +144,10 @@ pub fn run() -> i32 {
         }
     };
     line!("encoder: {encoder}");
-    let ffprobe = ffmpeg.parent().map(|d| d.join("ffprobe.exe")).filter(|p| p.is_file());
+    let ffprobe = ffmpeg
+        .parent()
+        .map(|d| d.join(platform::FFPROBE_EXE))
+        .filter(|p| p.is_file());
     line!(
         "ffprobe: {}",
         ffprobe
@@ -166,28 +172,28 @@ pub fn run() -> i32 {
     }
     let mut tone: Option<Child> = ffmpeg
         .parent()
-        .map(|d| d.join("ffplay.exe"))
+        .map(|d| d.join(platform::FFPLAY_EXE))
         .filter(|p| p.is_file())
         .and_then(|ffplay| {
-            Command::new(ffplay)
-                .args([
-                    "-nodisp",
-                    "-autoexit",
-                    "-loglevel",
-                    "quiet",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=frequency=440:sample_rate=48000",
-                    "-t",
-                    "30",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(NO_WINDOW)
-                .spawn()
-                .ok()
+            let mut cmd = Command::new(ffplay);
+            platform::hide_console(&mut cmd);
+            cmd.args([
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "quiet",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
         });
     let tone_started = tone.is_some();
     line!(

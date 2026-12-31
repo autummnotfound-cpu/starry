@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::clips::{validate_filename_format, DEFAULT_FILENAME_FORMAT};
-use crate::winutil::{self, Hotkey};
+use crate::platform::{self, Hotkey};
 
 pub const CLIP_COUNT: usize = 3;
 pub const MIN_CLIP_SECS: u32 = 5;
@@ -60,6 +60,10 @@ pub struct Config {
     pub long_hotkey: String,
     /// Saved-file name pattern; see `clips::FILENAME_TOKENS`.
     pub filename_format: String,
+    /// Closing the window hides Starry in the tray instead of quitting.
+    pub minimize_to_tray: bool,
+    /// Launch Starry automatically when the user signs in.
+    pub start_with_login: bool,
 }
 
 impl Default for Config {
@@ -74,10 +78,13 @@ impl Default for Config {
             clips: default_clip_slots(),
             long_hotkey: DEFAULT_LONG_HOTKEY.into(),
             filename_format: DEFAULT_FILENAME_FORMAT.into(),
+            minimize_to_tray: true,
+            start_with_login: false,
         }
     }
 }
 
+#[cfg(windows)]
 pub fn appdata_dir() -> PathBuf {
     match std::env::var_os("APPDATA") {
         Some(v) => PathBuf::from(v).join("Starry"),
@@ -85,6 +92,15 @@ pub fn appdata_dir() -> PathBuf {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn appdata_dir() -> PathBuf {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(v) if !v.is_empty() => PathBuf::from(v).join("starry"),
+        _ => home_dir().join(".config").join("starry"),
+    }
+}
+
+#[cfg(windows)]
 pub fn local_dir() -> PathBuf {
     match std::env::var_os("LOCALAPPDATA") {
         Some(v) => PathBuf::from(v).join("Starry"),
@@ -92,8 +108,24 @@ pub fn local_dir() -> PathBuf {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn local_dir() -> PathBuf {
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(v) if !v.is_empty() => PathBuf::from(v).join("starry"),
+        _ => home_dir().join(".local").join("share").join("starry"),
+    }
+}
+
+#[cfg(windows)]
 fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(target_os = "linux")]
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -123,10 +155,10 @@ impl Config {
         let defaults = default_clip_slots();
         for (i, slot) in self.clips.iter_mut().enumerate() {
             slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
-            slot.hotkey = winutil::canonical_chord(&slot.hotkey)
+            slot.hotkey = platform::canonical_chord(&slot.hotkey)
                 .unwrap_or_else(|| defaults[i].hotkey.clone());
         }
-        self.long_hotkey = winutil::canonical_chord(&self.long_hotkey)
+        self.long_hotkey = platform::canonical_chord(&self.long_hotkey)
             .unwrap_or_else(|| DEFAULT_LONG_HOTKEY.to_string());
         self.filename_format = self.filename_format.trim().to_string();
         if validate_filename_format(&self.filename_format).is_err() {

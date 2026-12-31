@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use std::os::windows::process::CommandExt;
-
-use crate::winutil::{primary_resolution, qpc_freq, qpc_now, NO_WINDOW};
+use crate::platform::{self, qpc_freq, qpc_now};
 
 pub const OUTPUT_W: u32 = 1920;
 pub const OUTPUT_H: u32 = 1080;
@@ -32,42 +30,6 @@ impl Segment {
     pub fn duration(&self) -> f64 {
         (self.end - self.start).max(0.0)
     }
-}
-
-/// True when the AMF GPU scaler (`vpp_amf`) can replace the CPU swscale chain.
-/// It only runs on AMD hardware encoders and it stretches rather than
-/// letterboxes, so it is used only for the primary monitor when that display
-/// already has the 16:9 shape of the 1920x1080 output. Anything else keeps
-/// the letterboxing swscale chain. Without the explicit full→studio range and
-/// bt709 profile the GPU path crushes darks and shifts colour.
-pub fn gpu_scale_chain(encoder: &str, monitor: u32) -> bool {
-    if encoder != "h264_amf" || monitor != 0 {
-        return false;
-    }
-    let (w, h) = primary_resolution();
-    if w <= 0 || h <= 0 {
-        return false;
-    }
-    let src = w as f64 / h as f64;
-    let dst = OUTPUT_W as f64 / OUTPUT_H as f64;
-    (src - dst).abs() <= 0.01
-}
-
-/// The capture filter chain. Desktop Duplication (GPU) → either the AMF video
-/// processor (16:9 AMF) or system memory → 1080p60 letterboxed scale → nv12.
-pub fn filter_chain(monitor: u32, encoder: &str) -> String {
-    if gpu_scale_chain(encoder, monitor) {
-        return format!(
-            "ddagrab=output_idx={monitor}:framerate={OUTPUT_FPS}:draw_mouse=1,\
-vpp_amf=w={OUTPUT_W}:h={OUTPUT_H}:format=nv12:in_color_range=full:\
-out_color_range=studio:color_profile=bt709,hwdownload,format=nv12"
-        );
-    }
-    format!(
-        "ddagrab=output_idx={monitor}:framerate={OUTPUT_FPS}:draw_mouse=1,hwdownload,format=bgra,\
-scale={OUTPUT_W}:{OUTPUT_H}:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
-pad={OUTPUT_W}:{OUTPUT_H}:(ow-iw)/2:(oh-ih)/2:color=black,format=nv12"
-    )
 }
 
 pub fn encoder_args(encoder: &str, bitrate_mbps: u32) -> Vec<String> {
@@ -112,10 +74,10 @@ pub fn encoder_args(encoder: &str, bitrate_mbps: u32) -> Vec<String> {
 /// Probe encoders in preference order with a short real encode. AMF/NVENC/QSV
 /// all offload the encode; libx264 is the last-resort CPU path.
 pub fn probe_encoder(ffmpeg: &Path) -> Result<String, String> {
-    let candidates = ["h264_amf", "h264_nvenc", "h264_qsv", "libx264"];
+    let candidates = platform::ENCODER_CANDIDATES;
     for name in candidates {
         let mut cmd = Command::new(ffmpeg);
-        cmd.creation_flags(NO_WINDOW);
+        platform::hide_console(&mut cmd);
         cmd.args([
             "-hide_banner",
             "-loglevel",
@@ -137,7 +99,10 @@ pub fn probe_encoder(ffmpeg: &Path) -> Result<String, String> {
             }
         }
     }
-    Err("no working H.264 encoder (tried h264_amf, h264_nvenc, h264_qsv, libx264)".into())
+    Err(format!(
+        "no working H.264 encoder (tried {})",
+        candidates.join(", ")
+    ))
 }
 
 /// Runs the probe on a background thread; the UI polls the shared state.
@@ -147,7 +112,7 @@ pub fn spawn_probe(ffmpeg: Option<PathBuf>) -> Arc<Mutex<ProbeState>> {
     thread::spawn(move || {
         let result = match ffmpeg {
             Some(ff) => probe_encoder(&ff),
-            None => Err("ffmpeg.exe not found".into()),
+            None => Err(format!("{} not found", platform::FFMPEG_EXE)),
         };
         let mut guard = st.lock().unwrap();
         *guard = match result {
@@ -161,7 +126,7 @@ pub fn spawn_probe(ffmpeg: Option<PathBuf>) -> Arc<Mutex<ProbeState>> {
 #[allow(dead_code)]
 pub fn ffprobe_path(ffmpeg: &Path) -> Option<PathBuf> {
     let dir = ffmpeg.parent()?;
-    let p = dir.join("ffprobe.exe");
+    let p = dir.join(platform::FFPROBE_EXE);
     if p.is_file() {
         Some(p)
     } else {
@@ -242,12 +207,14 @@ impl Capture {
         let out_pattern = session_dir.join("seg_%06d.ts");
 
         let mut cmd = Command::new(ffmpeg);
-        cmd.creation_flags(NO_WINDOW);
+        platform::hide_console(&mut cmd);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-            .arg(filter_chain(monitor, encoder));
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        for a in platform::capture_input_args(monitor, encoder) {
+            cmd.arg(a);
+        }
         cmd.arg("-an");
         for a in encoder_args(encoder, bitrate_mbps) {
             cmd.arg(a);

@@ -3,14 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::audio::{write_clip_audio, AudioRing};
 use crate::capture::{Segment, OUTPUT_FPS, OUTPUT_H, OUTPUT_W};
-use crate::winutil::NO_WINDOW;
+use crate::platform;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClipMeta {
@@ -439,7 +438,7 @@ fn run_remux_inner(job: RemuxJob) -> Result<ClipMeta, String> {
     let out_path = job.staging.staging_dir.join("out.mp4");
 
     let mut cmd = Command::new(&job.ffmpeg);
-    cmd.creation_flags(NO_WINDOW);
+    platform::hide_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
         .arg(&job.staging.list_path);
     if let Some(a) = &audio_path {
@@ -505,6 +504,56 @@ fn run_remux_inner(job: RemuxJob) -> Result<ClipMeta, String> {
     let text = serde_json::to_string_pretty(&meta).map_err(|e| format!("serialize meta: {e}"))?;
     fs::write(meta_path_for(&final_path), text).map_err(|e| format!("write meta sidecar: {e}"))?;
     Ok(meta)
+}
+
+/// Landscape thumbnail used by the library and the Home "Recent captures" strip.
+pub const THUMB_W: u32 = 256;
+pub const THUMB_H: u32 = 144;
+
+/// Decode one frame of `mp4` into raw RGBA (`width` × `height`), letterboxed on
+/// the dark panel colour. Returns None when FFmpeg cannot read a frame — the UI
+/// then keeps its kind badge. `seek` is tried first; a zero seek is the fallback
+/// for clips shorter than the requested offset.
+pub fn thumbnail_rgba(
+    ffmpeg: &Path,
+    mp4: &Path,
+    width: u32,
+    height: u32,
+    seek: f64,
+) -> Option<Vec<u8>> {
+    let expected = (width as usize) * (height as usize) * 4;
+    let mut seeks = vec![seek];
+    if seek > 0.0 {
+        seeks.push(0.0);
+    }
+    for ss in seeks {
+        let mut cmd = Command::new(ffmpeg);
+        platform::hide_console(&mut cmd);
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if ss > 0.0 {
+            cmd.args(["-ss", &format!("{ss:.3}")]);
+        }
+        cmd.args(["-i"])
+            .arg(mp4)
+            .args(["-frames:v", "1"])
+            .args([
+                "-vf",
+                &format!(
+                    "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,\
+pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x0b1020,format=rgba"
+                ),
+            ])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let Ok(out) = cmd.output() else {
+            continue;
+        };
+        if out.status.success() && out.stdout.len() == expected {
+            return Some(out.stdout);
+        }
+    }
+    None
 }
 
 /// Approximate number of 48 kHz stereo frames for a duration in seconds.

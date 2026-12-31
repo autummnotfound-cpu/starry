@@ -1,6 +1,5 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Margin, RichText,
-    Stroke, Vec2,
+    Stroke, TextureHandle, Vec2,
 };
 
 use crate::audio::{AudioService, AudioStatus};
@@ -19,18 +18,21 @@ use crate::capture::{spawn_probe, Capture, ProbeState, Segment};
 use crate::clips::{
     audio_frames_for, base_name_for, create_staging, delete_clip, format_base_name,
     format_duration, format_size, kind_label, kind_secs, now_iso, scan_library, stage_into,
-    stage_segments, validate_filename_format, ClipEntry, ClipMeta, RemuxJob, Staged,
-    DEFAULT_FILENAME_FORMAT,
+    stage_segments, thumbnail_rgba, validate_filename_format, ClipEntry, ClipMeta, RemuxJob,
+    Staged, DEFAULT_FILENAME_FORMAT, THUMB_H, THUMB_W,
 };
 use crate::config::{
     default_clips_dir, local_dir, ClipSlot, Config, CLIP_COUNT, MAX_CLIP_SECS, MIN_CLIP_SECS,
 };
-use crate::recording::AudioDumper;
-use crate::winutil::{
-    chord_from_parts, find_ffmpeg, foreground_game_label, monitor_count, open_folder,
-    open_with_default, show_in_folder, spawn_hotkey_thread, trim_working_set, validate_chord,
-    Hotkey, HotkeyCmd, HotkeyHandle, HotkeyState, HotkeyStatus, Metrics, ResourceSampler, NO_WINDOW,
+use crate::platform::{
+    self, chord_from_parts, find_ffmpeg, foreground_game_label, hide_console, monitor_count,
+    open_folder, open_url, open_with_default, show_in_folder, spawn_hotkey_thread, spawn_tray,
+    trim_working_set, validate_chord, Hotkey, HotkeyCmd, HotkeyHandle, HotkeyState, HotkeyStatus,
+    Metrics, ResourceSampler, TrayCmd, TrayEvent, TrayHandle, TrayInfo,
 };
+use crate::recording::AudioDumper;
+
+const REPO_URL: &str = "https://github.com/autummnotfound-cpu/starry";
 
 // ------------------------------------------------------------------ palette
 
@@ -154,6 +156,43 @@ enum ClipAction {
     CancelDelete,
 }
 
+/// One decoded first-frame texture per clip path, filled asynchronously.
+enum ThumbState {
+    Loading,
+    Ready(TextureHandle),
+    Failed,
+}
+
+/// Tray menu + tooltip content derived from the current settings and capture state.
+fn tray_info_for(cfg: &Config, capturing: bool, recording: bool) -> TrayInfo {
+    let mut clip_labels: [String; 3] = Default::default();
+    for (i, slot) in cfg.clips.iter().enumerate().take(3) {
+        clip_labels[i] = match platform::canonical_chord(&slot.hotkey) {
+            Some(chord) => format!("Save {} s clip ({chord})", slot.duration_secs),
+            None => format!("Save {} s clip", slot.duration_secs),
+        };
+    }
+    let record_label = match platform::canonical_chord(&cfg.long_hotkey) {
+        Some(chord) if recording => format!("Stop long recording ({chord})"),
+        Some(chord) => format!("Start long recording ({chord})"),
+        None if recording => "Stop long recording".to_string(),
+        None => "Start long recording".to_string(),
+    };
+    let tooltip = if recording {
+        "Starry — recording".to_string()
+    } else if capturing {
+        "Starry — instant replay ready".to_string()
+    } else {
+        "Starry — capture offline".to_string()
+    };
+    TrayInfo {
+        clip_labels,
+        record_label,
+        capturing,
+        tooltip,
+    }
+}
+
 // ------------------------------------------------------------------ app
 
 pub struct StarryApp {
@@ -183,12 +222,26 @@ pub struct StarryApp {
     last_metrics_at: Option<Instant>,
     last_trim_at: Option<Instant>,
     play_child: Option<Child>,
+    tray: Option<TrayHandle>,
+    tray_rx: Option<Receiver<TrayEvent>>,
+    tray_info: TrayInfo,
+    tray_hidden_once: bool,
+    allow_close: bool,
+    thumbs: HashMap<PathBuf, ThumbState>,
+    thumb_tx: Sender<(PathBuf, Option<Vec<u8>>)>,
+    thumb_rx: Receiver<(PathBuf, Option<Vec<u8>>)>,
 }
 
 impl StarryApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_theme(&cc.egui_ctx);
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        // The OS autostart entry is the truth for the toggle; a stale config flag
+        // (entry removed by hand, profile restored elsewhere) is corrected here.
+        let actual_autostart = platform::autostart_enabled();
+        if cfg.start_with_login != actual_autostart {
+            cfg.start_with_login = actual_autostart;
+        }
         let saved_cfg = cfg.clone();
         let ffmpeg = find_ffmpeg(cfg.ffmpeg_path.as_deref());
         let probe = spawn_probe(ffmpeg.clone());
@@ -203,6 +256,12 @@ impl StarryApp {
         } else {
             Some(Wizard::from_config(&cfg))
         };
+        let tray_info = tray_info_for(&cfg, false, false);
+        let (tray, tray_rx) = match spawn_tray(tray_info.clone()) {
+            Some((handle, rx)) => (Some(handle), Some(rx)),
+            None => (None, None),
+        };
+        let (thumb_tx, thumb_rx) = mpsc::channel();
         Self {
             cfg,
             saved_cfg,
@@ -230,6 +289,14 @@ impl StarryApp {
             last_metrics_at: None,
             last_trim_at: None,
             play_child: None,
+            tray,
+            tray_rx,
+            tray_info,
+            tray_hidden_once: false,
+            allow_close: false,
+            thumbs: HashMap::new(),
+            thumb_tx,
+            thumb_rx,
         }
     }
 
@@ -253,6 +320,71 @@ impl StarryApp {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        // Tray icon clicks and menu picks arrive on a channel; act on them before
+        // hotkeys so a tray "Save clip" behaves exactly like the hotkey.
+        let tray_events: Vec<TrayEvent> = self
+            .tray_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for ev in tray_events {
+            match ev {
+                TrayEvent::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayEvent::SaveClip(i) => {
+                    let secs = self
+                        .cfg
+                        .clips
+                        .get(i)
+                        .map(|s| s.duration_secs)
+                        .unwrap_or(15);
+                    let kind = format!("clip{secs}");
+                    self.save_clip(secs as f64, &kind);
+                }
+                TrayEvent::ToggleLong => self.toggle_recording(),
+                TrayEvent::Quit => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // Decoded clip thumbnails come back from worker threads as raw RGBA.
+        let thumb_results: Vec<(PathBuf, Option<Vec<u8>>)> = self.thumb_rx.try_iter().collect();
+        for (path, data) in thumb_results {
+            if !self.clips.iter().any(|c| c.path == path) {
+                continue;
+            }
+            let state = match data {
+                Some(bytes) if bytes.len() == (THUMB_W * THUMB_H * 4) as usize => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [THUMB_W as usize, THUMB_H as usize],
+                        &bytes,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("thumb:{}", path.display()),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    ThumbState::Ready(tex)
+                }
+                _ => ThumbState::Failed,
+            };
+            self.thumbs.insert(path, state);
+        }
+
+        let capturing_now = self.capture.as_ref().map(|c| c.is_running()).unwrap_or(false);
+        let info = tray_info_for(&self.cfg, capturing_now, self.recording.is_some());
+        if info != self.tray_info {
+            self.tray_info = info.clone();
+            if let Some(tray) = &self.tray {
+                tray.send(TrayCmd::Info(info));
+            }
+        }
+
         // While the user is capturing a chord, global hotkeys are unregistered so the
         // keys reach the window instead of firing an action. Resume when capture ends.
         let capturing = self.chord_capture.is_some();
@@ -422,12 +554,15 @@ impl StarryApp {
         let ffplay = self
             .ffmpeg
             .as_ref()
-            .map(|f| f.with_file_name("ffplay.exe"))
+            .map(|f| f.with_file_name(platform::FFPLAY_EXE))
             .filter(|p| p.is_file());
         let Some(ffplay) = ffplay else {
             self.notice(
                 NoticeKind::Info,
-                "ffplay.exe not found beside ffmpeg — opening with the system player.",
+                format!(
+                    "{} not found beside FFmpeg — opening with the system player.",
+                    platform::FFPLAY_EXE
+                ),
             );
             open_with_default(path);
             return;
@@ -452,8 +587,8 @@ impl StarryApp {
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(NO_WINDOW);
+            .stderr(Stdio::null());
+        hide_console(&mut cmd);
         match cmd.spawn() {
             Ok(child) => self.play_child = Some(child),
             Err(e) => {
@@ -547,14 +682,40 @@ impl StarryApp {
 
     fn refresh_clips(&mut self) {
         self.clips = scan_library(Path::new(self.cfg.clips_dir.trim()));
+        let clips = &self.clips;
+        self.thumbs.retain(|path, _| clips.iter().any(|c| &c.path == path));
+    }
+
+    /// Queue a first-frame thumbnail decode for `entry` unless one is cached or
+    /// already in flight. Missing ffmpeg or a failed decode leaves the kind badge.
+    fn ensure_thumbnail(&mut self, entry: &ClipEntry) {
+        if self.thumbs.contains_key(&entry.path) {
+            return;
+        }
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
+            self.thumbs.insert(entry.path.clone(), ThumbState::Failed);
+            return;
+        };
+        self.thumbs
+            .insert(entry.path.clone(), ThumbState::Loading);
+        let tx = self.thumb_tx.clone();
+        let path = entry.path.clone();
+        let seek = 0.5_f64.min((entry.meta.duration_secs * 0.25).max(0.0));
+        thread::spawn(move || {
+            let data = thumbnail_rgba(&ffmpeg, &path, THUMB_W, THUMB_H, seek);
+            let _ = tx.send((path, data));
+        });
     }
 
     fn start_capture_with(&mut self, encoder: &str) {
         let Some(ffmpeg) = self.ffmpeg.clone() else {
-            self.capture_failed = Some("ffmpeg.exe not found".into());
+            let missing = format!("{} not found", platform::FFMPEG_EXE);
+            self.capture_failed = Some(missing);
             self.notice(
                 NoticeKind::Error,
-                "ffmpeg.exe not found — put it beside Starry.exe or set its path in Settings.",
+                format!(
+                    "FFmpeg not found — put it beside Starry or set its path in Settings."
+                ),
             );
             return;
         };
@@ -618,7 +779,7 @@ impl StarryApp {
         let start_time = segs[0].start;
         let start_qpc = cap.video_time_to_qpc(start_time);
         let Some(ffmpeg) = self.ffmpeg.clone() else {
-            self.notice(NoticeKind::Error, "ffmpeg.exe not found.");
+            self.notice(NoticeKind::Error, "FFmpeg not found.");
             return;
         };
         let clips_dir = PathBuf::from(self.cfg.clips_dir.trim());
@@ -787,7 +948,7 @@ impl StarryApp {
         let Some(ffmpeg) = self.ffmpeg.clone() else {
             rec.dumper.take();
             let _ = fs::remove_dir_all(&rec.stage_dir);
-            self.notice(NoticeKind::Error, "ffmpeg.exe not found — recording discarded.");
+            self.notice(NoticeKind::Error, "FFmpeg not found — recording discarded.");
             return;
         };
         let list_path = match stage_into(&rec.stage_dir, &segs) {
@@ -885,6 +1046,14 @@ impl StarryApp {
         self.cfg.normalize();
 
         let old = self.saved_cfg.clone();
+        if old.start_with_login != self.cfg.start_with_login {
+            if let Err(e) = platform::set_autostart(self.cfg.start_with_login) {
+                // Keep the toggle honest: the OS entry was not changed.
+                self.cfg.start_with_login = old.start_with_login;
+                self.notice(NoticeKind::Error, format!("Start with login: {e}"));
+                return;
+            }
+        }
         if let Err(e) = self.cfg.save() {
             self.notice(NoticeKind::Error, format!("Could not save settings: {e}"));
             return;
@@ -1159,7 +1328,11 @@ impl StarryApp {
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Version 0.1.0").size(10.5).color(DIM));
+                    ui.label(
+                        RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            .size(10.5)
+                            .color(DIM),
+                    );
                     ui.add_space(10.0);
                     let (txt, dot, sub) = if capturing {
                         let tag = if enc.is_empty() {
@@ -1455,6 +1628,115 @@ impl StarryApp {
             open_folder(&dir);
         }
 
+        // Recent captures strip: newest saved clips at a glance, click to play.
+        let recent: Vec<ClipEntry> = self.clips.iter().take(6).cloned().collect();
+        if !recent.is_empty() {
+            for entry in &recent {
+                self.ensure_thumbnail(entry);
+            }
+            let mut play_recent: Option<ClipEntry> = None;
+            let mut view_all = false;
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                section_title(ui, "Recent captures");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, "View all").clicked() {
+                        view_all = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let gap = 10.0;
+            let avail = ui.available_width();
+            let slot_w = ((avail - gap * 2.0) / 3.0).floor().max(150.0);
+            let thumb_w = slot_w - 14.0;
+            let thumb_h = thumb_w * 9.0 / 16.0;
+            let slot_h = thumb_h + 14.0 + 40.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                for entry in &recent {
+                    let tex = match self.thumbs.get(&entry.path) {
+                        Some(ThumbState::Ready(t)) => Some(t.clone()),
+                        _ => None,
+                    };
+                    let kind_col = kind_color(&entry.meta.kind);
+                    let short = kind_short(&entry.meta.kind);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let hover = resp.hovered();
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(
+                        rect,
+                        CornerRadius::same(13),
+                        if hover { CARD_HI } else { CARD },
+                    );
+                    p.rect_stroke(
+                        rect,
+                        CornerRadius::same(13),
+                        Stroke::new(
+                            1.0_f32,
+                            if hover { tint(ACCENT, 190) } else { BORDER },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let thumb_rect = egui::Rect::from_min_size(
+                        rect.min + Vec2::new(7.0, 7.0),
+                        Vec2::new(thumb_w, thumb_h),
+                    );
+                    if let Some(t) = &tex {
+                        paint_thumb(ui, thumb_rect, t, kind_col, &short);
+                    } else {
+                        let p = ui.painter_at(rect);
+                        p.rect_filled(thumb_rect, CornerRadius::same(9), tint(kind_col, 44));
+                        p.rect_stroke(
+                            thumb_rect,
+                            CornerRadius::same(9),
+                            Stroke::new(1.0_f32, tint(kind_col, 150)),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.text(
+                            thumb_rect.center(),
+                            Align2::CENTER_CENTER,
+                            &short,
+                            FontId::new(15.0, semibold_family()),
+                            lighten(kind_col, 96),
+                        );
+                    }
+                    let p = ui.painter_at(rect);
+                    let name_y = thumb_rect.bottom() + 8.0;
+                    p.text(
+                        egui::pos2(rect.left() + 11.0, name_y),
+                        Align2::LEFT_TOP,
+                        &entry.meta.file_name,
+                        FontId::new(11.8, semibold_family()),
+                        TEXT,
+                    );
+                    p.text(
+                        egui::pos2(rect.left() + 11.0, name_y + 16.0),
+                        Align2::LEFT_TOP,
+                        format!(
+                            "{} · {} · {}",
+                            kind_label(&entry.meta.kind),
+                            format_duration(entry.meta.duration_secs),
+                            format_size(entry.meta.size_bytes)
+                        ),
+                        FontId::new(10.5, FontFamily::Proportional),
+                        MUTED,
+                    );
+                    if resp.clicked() {
+                        play_recent = Some(entry.clone());
+                    }
+                }
+            });
+            if let Some(e) = play_recent {
+                self.play_clip(&e.path);
+            }
+            if view_all {
+                self.page = Page::Clips;
+            }
+        }
+
         // Offline card
         if let Some(err) = offline {
             ui.add_space(14.0);
@@ -1579,7 +1861,7 @@ impl StarryApp {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 2.5, DIM);
             ui.label(
-                RichText::new("Audio records desktop/game sound via Windows loopback. Microphone capture is not part of v1.")
+                RichText::new("Audio records what your speakers play through system loopback. Microphones are not recorded.")
                     .size(11.5)
                     .color(DIM),
             );
@@ -1685,8 +1967,13 @@ impl StarryApp {
                 });
         } else {
             for entry in &clips {
+                self.ensure_thumbnail(entry);
+                let thumb = match self.thumbs.get(&entry.path) {
+                    Some(ThumbState::Ready(t)) => Some(t.clone()),
+                    _ => None,
+                };
                 let confirming = self.confirm_delete.as_deref() == Some(entry.path.as_path());
-                if let Some(a) = clip_row(ui, entry, confirming) {
+                if let Some(a) = clip_row(ui, entry, confirming, thumb.as_ref()) {
                     action = Some(a);
                 }
                 ui.add_space(8.0);
@@ -1811,7 +2098,10 @@ impl StarryApp {
             section_title(ui, "FFmpeg");
             ui.add(
                 egui::Label::new(
-                    RichText::new("Starry captures and encodes with FFmpeg. Leave empty to auto-detect ffmpeg.exe beside Starry.exe, on PATH, or via the STARRY_FFMPEG variable.")
+                    RichText::new(format!(
+                        "Starry captures and encodes with FFmpeg. Leave empty to auto-detect {} beside the Starry executable, on PATH, or via the STARRY_FFMPEG variable.",
+                        platform::FFMPEG_EXE
+                    ))
                         .size(12.0)
                         .color(MUTED),
                 )
@@ -1826,11 +2116,11 @@ impl StarryApp {
                         .hint_text("Auto-detect"),
                 );
                 if ghost_button(ui, "Browse…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_title("Select ffmpeg.exe")
-                        .add_filter("ffmpeg", &["exe"])
-                        .pick_file()
-                    {
+                    let dialog = rfd::FileDialog::new()
+                        .set_title(format!("Select {}", platform::FFMPEG_EXE));
+                    #[cfg(windows)]
+                    let dialog = dialog.add_filter("ffmpeg", &["exe"]);
+                    if let Some(p) = dialog.pick_file() {
                         ff_text = p.to_string_lossy().to_string();
                     }
                 }
@@ -1921,15 +2211,74 @@ impl StarryApp {
         });
         ui.add_space(10.0);
 
+        // App behaviour (tray, autostart)
+        card(ui, |ui| {
+            section_title(ui, "App");
+            if platform::TRAY_SUPPORTED {
+                ui.horizontal(|ui| {
+                    ui.label(label_semibold(13.0, TEXT, "Keep running in the tray"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        toggle(ui, &mut self.cfg.minimize_to_tray);
+                    });
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Closing the window hides Starry to the notification area. Hotkeys and the tray menu keep working; use Quit in the tray menu to exit.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+            }
+            ui.horizontal(|ui| {
+                ui.label(label_semibold(13.0, TEXT, "Start with login"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    toggle(ui, &mut self.cfg.start_with_login);
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Launch Starry automatically when you sign in, so the replay buffer is warm before you start playing.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(10.0);
+
         // About & setup
         let audio_line = audio_text(&self.audio.status());
         let encoder_line = self
             .encoder_used
             .clone()
             .unwrap_or_else(|| "not started".into());
+        let version = env!("CARGO_PKG_VERSION");
+        let ffmpeg_line = self
+            .ffmpeg
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".to_string());
+        let config_dir = crate::config::appdata_dir();
+        let diag = format!(
+            "Starry {version}\nPlatform: {}\nEncoder: {encoder_line}\nFFmpeg: {ffmpeg_line}\nAudio: {}\nConfig: {}\nClips folder: {}",
+            platform::PLATFORM_NAME,
+            audio_line.0,
+            config_dir.display(),
+            self.cfg.clips_dir,
+        );
+        let mut copy_diag = false;
+        let mut open_github = false;
+        let mut open_config = false;
         card(ui, |ui| {
             section_title(ui, "About & setup");
-            kv(ui, "Version", "0.1.0");
+            kv(ui, "Version", version);
+            kv(ui, "Platform", platform::PLATFORM_NAME);
             kv(ui, "Format", "1920×1080 · 60 fps · H.264 + AAC");
             kv(ui, "Encoder", &encoder_line);
             ui.horizontal(|ui| {
@@ -1942,15 +2291,39 @@ impl StarryApp {
                 );
             });
             ui.label(
-                RichText::new("Desktop loopback only — microphone capture is not part of v1.")
+                RichText::new("System audio only — microphones are not recorded.")
                     .size(12.0)
                     .color(MUTED),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ghost_button(ui, "Copy diagnostics").clicked() {
+                    copy_diag = true;
+                }
+                if ghost_button(ui, "Open GitHub").clicked() {
+                    open_github = true;
+                }
+                if ghost_button(ui, "Open config folder").clicked() {
+                    open_config = true;
+                }
+            });
+            ui.add_space(6.0);
             if ghost_button(ui, "Run setup wizard again").clicked() {
                 run_wizard = true;
             }
         });
+        if copy_diag {
+            ui.ctx().copy_text(diag);
+            self.notice(NoticeKind::Good, "Diagnostics copied to clipboard.");
+        }
+        if open_github {
+            open_url(REPO_URL);
+        }
+        if open_config {
+            let _ = fs::create_dir_all(&config_dir);
+            open_folder(&config_dir);
+        }
         ui.add_space(12.0);
 
         let dirty = self.cfg != self.saved_cfg;
@@ -2200,7 +2573,11 @@ impl StarryApp {
                                     ui.vertical_centered(|ui| {
                                         ui.label(
                                             RichText::new(
-                                                "Starry v0.1.0 · 1080p60 instant replay · clips save as standard MP4 files",
+                                                concat!(
+                                                    "Starry v",
+                                                    env!("CARGO_PKG_VERSION"),
+                                                    " · 1080p60 instant replay · clips save as standard MP4 files"
+                                                ),
                                             )
                                             .size(11.0)
                                             .color(DIM),
@@ -2253,6 +2630,24 @@ impl StarryApp {
 
 impl eframe::App for StarryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Closing the window hides Starry in the tray while capture keeps running.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.cfg.minimize_to_tray
+            && self.tray.is_some()
+            && !self.allow_close
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if !self.tray_hidden_once {
+                self.tray_hidden_once = true;
+                if let Some(tray) = &self.tray {
+                    tray.send(TrayCmd::Notify(
+                        "Starry is still running".into(),
+                        "Hotkeys keep working. Click the tray icon to reopen, or right-click it for clips, recording and Quit.".into(),
+                    ));
+                }
+            }
+        }
         self.tick(ctx);
         self.handle_chord_input(ctx);
         if self.wizard.is_some() {
@@ -2900,9 +3295,67 @@ fn clip_tile(
     resp.clicked()
 }
 
-fn clip_row(ui: &mut egui::Ui, entry: &ClipEntry, confirming: bool) -> Option<ClipAction> {
-    let mut action: Option<ClipAction> = None;
-    let kind_col = match entry.meta.kind.as_str() {
+/// Pill switch used on the Settings › App card. Returns true when toggled.
+fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let changed = resp.clicked();
+    if changed {
+        *on = !*on;
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let bg = if *on {
+        ACCENT
+    } else {
+        Color32::from_rgb(40, 52, 86)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(12), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, if *on { tint(ACCENT, 220) } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    let cx = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+    p.circle_filled(egui::pos2(cx, rect.center().y), 8.5, Color32::WHITE);
+    changed
+}
+
+/// Paints the clip's decoded thumbnail in `rect` with rounded corners and a
+/// small kind pill layered on the lower-left. Used by the library and Home.
+fn paint_thumb(ui: &mut egui::Ui, rect: egui::Rect, tex: &TextureHandle, kind_col: Color32, short: &str) {
+    let p = ui.painter();
+    let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(10), Color32::WHITE)
+        .with_texture(
+            tex.id(),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        );
+    p.add(shape);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, tint(kind_col, 190)),
+        egui::StrokeKind::Inside,
+    );
+    let pill_w = (short.len() as f32 * 6.4 + 14.0).max(30.0);
+    let pill = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 5.0, rect.bottom() - 21.0),
+        Vec2::new(pill_w, 16.0),
+    );
+    p.rect_filled(pill, CornerRadius::same(6), Color32::from_rgba_unmultiplied(6, 9, 20, 205));
+    p.text(
+        pill.center(),
+        Align2::CENTER_CENTER,
+        short,
+        FontId::new(9.5, semibold_family()),
+        lighten(kind_col, 110),
+    );
+}
+
+/// Badge tone for a clip kind (recording, clip15/30/60, custom clip length).
+fn kind_color(kind: &str) -> Color32 {
+    match kind {
         "recording" => Color32::from_rgb(196, 62, 86),
         other => match kind_secs(other) {
             Some(15) => TILE_15,
@@ -2911,14 +3364,29 @@ fn clip_row(ui: &mut egui::Ui, entry: &ClipEntry, confirming: bool) -> Option<Cl
             Some(_) => ACCENT,
             None => ACCENT,
         },
-    };
-    let short = match entry.meta.kind.as_str() {
+    }
+}
+
+/// Short badge text for a clip kind: "REC", "15 s", "30 s"…
+fn kind_short(kind: &str) -> String {
+    match kind {
         "recording" => "REC".to_string(),
         other => match kind_secs(other) {
             Some(secs) => format!("{secs} s"),
             None => other.to_string(),
         },
-    };
+    }
+}
+
+fn clip_row(
+    ui: &mut egui::Ui,
+    entry: &ClipEntry,
+    confirming: bool,
+    thumb: Option<&TextureHandle>,
+) -> Option<ClipAction> {
+    let mut action: Option<ClipAction> = None;
+    let kind_col = kind_color(&entry.meta.kind);
+    let short = kind_short(&entry.meta.kind);
     let kind_col_text = lighten(kind_col, 96);
     Frame::new()
         .fill(if confirming {
@@ -2962,24 +3430,31 @@ fn clip_row(ui: &mut egui::Ui, entry: &ClipEntry, confirming: bool) -> Option<Cl
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let (brect, _) =
-                            ui.allocate_exact_size(Vec2::new(68.0, 56.0), egui::Sense::hover());
-                        let p = ui.painter();
-                        p.rect_filled(brect, CornerRadius::same(12), tint(kind_col, 52));
-                        p.rect_stroke(
-                            brect,
-                            CornerRadius::same(12),
-                            Stroke::new(1.0_f32, tint(kind_col, 170)),
-                            egui::StrokeKind::Inside,
-                        );
-                        p.text(
-                            brect.center(),
-                            Align2::CENTER_CENTER,
-                            &short,
-                            FontId::new(15.5, semibold_family()),
-                            kind_col_text,
-                        );
-                        ui.add_space(2.0);
+                        if let Some(tex) = thumb {
+                            let (brect, _) = ui
+                                .allocate_exact_size(Vec2::new(96.0, 54.0), egui::Sense::hover());
+                            paint_thumb(ui, brect, tex, kind_col, &short);
+                            ui.add_space(2.0);
+                        } else {
+                            let (brect, _) =
+                                ui.allocate_exact_size(Vec2::new(68.0, 56.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(brect, CornerRadius::same(12), tint(kind_col, 52));
+                            p.rect_stroke(
+                                brect,
+                                CornerRadius::same(12),
+                                Stroke::new(1.0_f32, tint(kind_col, 170)),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                brect.center(),
+                                Align2::CENTER_CENTER,
+                                &short,
+                                FontId::new(15.5, semibold_family()),
+                                kind_col_text,
+                            );
+                            ui.add_space(2.0);
+                        }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.5;
                             ui.add(
@@ -3566,8 +4041,10 @@ fn wizard_capture(
     let (ff_line, ff_col) = match ff_found {
         Some(p) => (format!("In use · {p}"), GREEN),
         None => (
-            "Not found — place ffmpeg.exe beside Starry.exe or set it later in Settings."
-                .to_string(),
+            format!(
+                "Not found — place {} beside the Starry executable or set it later in Settings.",
+                platform::FFMPEG_EXE
+            ),
             AMBER,
         ),
     };
@@ -3587,7 +4064,7 @@ fn wizard_capture(
     ui.add(
         egui::Label::new(
             RichText::new(
-                "Audio records Windows loopback — what your speakers play. Microphone input is not recorded in v1. Live CPU and RAM readings appear in the top bar once capture starts.",
+                "Audio records what your speakers play through system loopback. Microphone input is not recorded. Live CPU and RAM readings appear in the top bar once capture starts.",
             )
             .size(12.0)
             .color(MUTED),
@@ -4173,7 +4650,7 @@ fn wizard_ready(
                 ui.painter().circle_filled(r.center(), 4.0, AMBER);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Desktop audio only — microphone capture is not part of v1.")
+                        RichText::new("System audio only — microphones are not recorded.")
                             .size(12.0)
                             .color(TEXT),
                     )
@@ -4301,29 +4778,26 @@ fn audio_text(s: &AudioStatus) -> (String, Color32) {
 }
 
 fn setup_theme(ctx: &egui::Context) {
-    // ---- fonts: Segoe UI + Semibold + Consolas from the Windows font folder.
-    // If any read fails egui's bundled fonts stay in place and semibold_family() falls back.
+    // ---- fonts: platform UI sans + semibold + mono (Segoe UI on Windows,
+    // DejaVu/Liberation on Linux). If a read fails egui's bundled fonts stay
+    // in place and semibold_family() falls back to the proportional family.
     let mut fonts = egui::FontDefinitions::default();
     let default_prop = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    let font_dir = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("Fonts");
-    let load = |name: &str| fs::read(font_dir.join(name)).ok();
+    let sys = platform::system_fonts();
 
     let mut sans_loaded = false;
-    if let Some(bytes) = load("segoeui.ttf") {
+    if let Some(bytes) = sys.sans {
         fonts
             .font_data
             .insert("starry-sans".into(), Arc::new(FontData::from_owned(bytes)));
         sans_loaded = true;
     }
     let mut semibold_loaded = false;
-    if let Some(bytes) = load("seguisb.ttf") {
+    if let Some(bytes) = sys.semibold {
         fonts.font_data.insert(
             "starry-semibold".into(),
             Arc::new(FontData::from_owned(bytes)),
@@ -4343,7 +4817,7 @@ fn setup_theme(ctx: &egui::Context) {
         prop.extend(default_prop.iter().cloned());
         fonts.families.insert(FontFamily::Proportional, prop);
     }
-    if let Some(bytes) = load("consola.ttf") {
+    if let Some(bytes) = sys.mono {
         fonts
             .font_data
             .insert("starry-mono".into(), Arc::new(FontData::from_owned(bytes)));

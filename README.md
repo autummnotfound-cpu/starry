@@ -1,112 +1,98 @@
 # Starry
 
-1080p60 instant replay clipper for Windows. It keeps a rolling buffer of your screen and desktop audio, saves clips of 15 / 30 / 60 seconds on hotkeys (durations and hotkeys are editable), and records unlimited long-form video to MP4. Clips land in a normal folder and play in the bundled player.
+1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player.
+
+## What's new in v1.0.0
+
+- **System tray icon** (Windows): Open, Save clip 1/2/3, Start / Stop recording, Quit. Closing the window can minimize to the tray instead of quitting, and a tray balloon shows once when it does.
+- **Clip thumbnails**: the Clips library and Home's **Recent captures** strip render real frame previews, with a kind-colored badge when a preview isn't available yet.
+- **Home · Recent captures**: the six newest clips as large cards. Click one to play it, or jump to the full library.
+- **Start with login**: one switch in Settings → App. Windows writes the current-user Run entry; Linux writes `~/.config/autostart/starry.desktop`. If the OS refuses, the switch reverts and says why.
+- **About card**: version, platform, Copy diagnostics, Open GitHub, Open config folder.
+- **Linux build**: the same app compiled natively for X11 / XWayland desktops.
 
 ## Run it
 
-`dist\Starry\Starry.exe`
+### Windows
 
-The folder is self-contained: `Starry.exe` plus `ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`. No installer.
+Unzip `Starry-Setup.zip` and run `Starry.exe`. The folder is self-contained: `Starry.exe` plus `ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`. No installer.
 
-**Requirements:** Windows 10/11 (64-bit), a GPU with a working H.264 encoder (AMD AMF, NVIDIA NVENC, Intel QSV) or a fast CPU for the `libx264` fallback. GPU drivers must be current; capture uses Desktop Duplication.
+**Requirements:** Windows 10/11 (64-bit), a GPU with a working H.264 encoder (AMD AMF, NVIDIA NVENC, Intel QSV) or a fast CPU for the `libx264` fallback. Capture uses Desktop Duplication.
+
+### Linux
+
+Download `Starry-Linux-x86_64.tar.gz`, unpack, and run `./Starry/Starry`. Starry does not bundle FFmpeg on Linux; install it from your distro (or point `STARRY_FFMPEG` at a binary, or set the path in Settings).
+
+Runtime packages (Debian/Ubuntu names):
+
+```
+sudo apt install ffmpeg pulseaudio-utils x11-utils
+```
+
+- `ffmpeg` — capture and encoding (`x11grab`, `x11` input for hotkeys is built into Starry, `ffprobe`/`ffplay` ship with the same package)
+- `pulseaudio-utils` — `parec` for recording what your speakers play (on PipeWire, install `pipewire-pulse`; its Pulse compatibility layer provides `parec` as well)
+- `x11-utils` — `xprop`, used to name the focused app in clip metadata
+
+**Session requirements:** run Starry under **X11**, or under **XWayland** with global shortcuts permitted. Global hotkeys use `XGrabKey` on the X display and capture uses `x11grab`, so a pure Wayland session does not expose either. On GNOME Wayland, log into "Ubuntu on Xorg" (or equivalent). On KDE Plasma Wayland, XWayland apps may not receive global grabs unless the compositor allows them; an X11 session is the reliable choice.
+
+Linux specifics:
+
+- **One display.** `x11grab` captures the whole X screen and letterboxes it to 1920×1080. Use Settings → Capture to pick the encoder (NVENC → QSV → libx264).
+- **System audio only.** `parec --device=@DEFAULT_MONITOR@` records the default sink's monitor; microphones are not recorded.
+- **No tray icon.** Closing the window quits on Linux. The tray setting is hidden.
+- **Start with login** writes an XDG autostart entry.
+- **Show in folder** opens the containing folder with `xdg-open`.
+- **Desktop entry:** `starry.desktop` is included in the tarball if you want a launcher icon.
+- **CPU / RAM chips** are read from `/proc`.
+- `./Starry --selftest` runs a headless end-to-end check (capture, loopback audio, clip save, long recording, ffprobe validation) and logs to `$TMPDIR/starry-selftest.log`.
 
 ## First run
 
 A 5-step setup wizard opens:
 
 1. **Welcome** — what Starry does.
-2. **Capture** — picks the fastest working encoder (AMD → NVIDIA → Intel → CPU), shows the capture format, and lists the desktop loopback audio format. No audio devices to choose.
-3. **Clips** — edit each slot's clip length (5–300 s) and rebind the three clip hotkeys plus the long-recording hotkey. Click a hotkey, press the new chord (modifiers held, F1–F24 work alone), `Esc` cancels. Duplicates are rejected with "already used by another action". The Ready step and the Home screen show the values you picked.
-4. **Folder** — where MP4s go and how they are named. Default folder: `C:\Users\<you>\Videos\Starry Clips`; default file name format: `{game}_{date}_{time}_{kind}`. The filename field has a live preview (clip, long recording, sidecar) and validates as you type.
-5. **Ready** — summary of encoder, display, clip durations, hotkeys, folder and a sample file name; starts capture.
+2. **Capture** — picks the fastest working encoder (on Windows AMD → NVIDIA → Intel → CPU; on Linux NVIDIA → Intel → CPU), shows the capture format, and lists the desktop loopback audio status.
+3. **Clips** — edit each slot's clip length (5–300 s) and rebind the three clip hotkeys plus the long-recording hotkey. Click a hotkey, press the new chord (modifiers held, F1–F24, letters, digits, or navigation keys). Esc cancels; conflicts are shown per slot.
+4. **Folder** — pick where clips go and edit the saved-file name format. Tokens: `{game}`, `{date}`, `{time}`, `{timestamp}`, `{kind}` (with `{kind}` becoming `clip<N>` or `recording`).
+5. **Ready** — summary; Finish saves and starts the replay buffer.
 
-The wizard can be re-run any time from **Settings → Run setup wizard again**.
+Defaults: clip slots 15 s / 30 s / 60 s on `F8` / `F9` / `F10`, long recording on `F11`.
 
-## Using it
+## Daily use
 
-| Action | Default hotkey | On screen |
+- **Hotkeys** work globally, even when Starry is unfocused, unless a higher-priority chord is already taken; Settings → Clips shows each binding's live state.
+- **Clip save** grabs the last N seconds from the rolling buffer, muxes the matching audio into an MP4, and writes a `.mp4.meta.json` sidecar next to it.
+- **Long recording** streams to disk until you toggle it off, with no time limit.
+- **Clips library**: thumbnails, filter, Play, Show in folder, Delete (asks for confirmation). Deleting removes the MP4 and its sidecar only.
+- **Capture / Buffer**: display, bitrate, buffer length (how far back clips can reach), encoder, and folder. Changing capture settings restarts the buffer on the next save.
+- **App**: minimize to tray (Windows) and start with login.
+- **About**: version, platform, diagnostics for bug reports.
+
+## Where things live
+
+| | Windows | Linux |
 |---|---|---|
-| Save last 15 s | `F8` | Home → Clip 1 tile |
-| Save last 30 s | `F9` | Home → Clip 2 tile |
-| Save last 60 s | `F10` | Home → Clip 3 tile |
-| Start / stop long recording | `Ctrl+Shift+R` | Home → Start / Stop recording button |
-
-- Every clip slot's length (5–300 s) and hotkey, plus the long-recording hotkey, are editable in **Settings → Clips & hotkeys** and in the wizard's **Clips** step. Unsaved edits show `unsaved`; **Save changes** persists them and restarts the hotkey listener and capture so the new buffer length is honoured. While a hotkey row is capturing, global hotkeys are suspended so the key reaches the window.
-- Hotkeys are global, so they work while a game has focus. The Home → Hotkeys card shows `active` only if Windows granted the registration.
-- **Clips** lists everything in the clips folder, newest first, with duration, size, resolution, audio status and game/desktop label. Each row has **Play**, **Show in folder**, and **Delete** (asks for confirmation).
-- **Play** opens the clip in the bundled `ffplay.exe` (`-x 1280 -y 720 -hwaccel auto -autoexit`, fixed 16:9 preview) so playback does not depend on the system's default player. Only one preview runs at a time: pressing Play on another row (or the same row again) kills the current preview and starts the new one.
-- Saving a clip happens in the background: the last N seconds of segments are re-muxed with the matching audio slice into one MP4. During the first seconds after startup, or after changing settings, the buffer is still filling and the tiles show `Buffering X / N s`.
-- **Long recording** writes from the moment you start until you stop, with no time limit, then appears in Clips as a single MP4. If disk space runs low the capture stops with the real FFmpeg error shown.
-- **Settings** — display, bitrate (10–40 Mbps), buffer length (60–300 s, automatically raised to cover the longest clip slot), FFmpeg path, clips folder, file name format (with live example), clip slots & hotkeys, and the setup wizard. Saving settings that affect capture restarts it; saving an invalid file name format is rejected with the reason shown.
-
-## Capture pipeline
-
-- FFmpeg Desktop Duplication (`ddagrab`) captures the selected display at 1920×1080 60 fps.
-- On AMD AMF with a 16:9 primary display, scaling and colour conversion stay on the GPU: `ddagrab=...,vpp_amf=w=1920:h=1080:format=nv12:in_color_range=full:out_color_range=studio:color_profile=bt709,hwdownload,format=nv12`. Full-range desktop RGB is converted to studio-range BT.709 NV12 and fed straight to `h264_amf`, with no CPU `swscale` pass. Any other encoder, non-primary monitor or non-16:9 display uses the `swscale` letterbox chain instead, so the output is always 1920×1080 with correct colour.
-- Video is encoded as H.264 High, 20 Mbps CBR default, 1-second MPEG-TS segments. Audio is AAC 160 kbps stereo.
-
-## Where files go
-
-- Clips: chosen folder (default `%USERPROFILE%\Videos\Starry Clips`), named by the configurable `filename_format` pattern — default `<Game>_<date>_<time>_clip<N>.mp4` (where N is the slot's duration in seconds at save time) or `_recording.mp4` — each with an `.mp4.meta.json` sidecar (`file_name`, `kind`, `created`, `duration_secs`, `game`, `size_bytes`, `width`, `height`, `fps`, `has_audio`). A name collision gets `_2`, `_3`, … appended before `.mp4`.
-- Rolling buffer: `%LOCALAPPDATA%\Starry\ring\session_<pid>\` (1-second MPEG-TS segments, kept on disk — not in RAM — and pruned to the buffer length; removed on exit).
-- Config: `%APPDATA%\Starry\config.json` (`setup_complete`, `clips_dir`, `filename_format`, `monitor`, `bitrate_mbps`, `keep_segments`, `ffmpeg_path`, `clips` = array of `{duration_secs, hotkey}`, `long_hotkey`). Out-of-range values are clamped, invalid chords fall back to defaults, invalid filename formats fall back to the default pattern, and duplicate chords are resolved on load.
-- Staging for saves/recordings lives under `<clips_dir>\.staging\` and is cleaned up after the MP4 is written.
-
-## File naming
-
-`filename_format` is a plain pattern; the `.mp4` and `.mp4.meta.json` extensions are appended automatically.
-
-| Token | Expands to | Example |
-|---|---|---|
-| `{game}` | Foreground window label, sanitized to letters/digits/`-`/`_` (max 28 chars, `Desktop` if unknown) | `Valorant` |
-| `{date}` | Local date | `2026-12-31` |
-| `{time}` | Local time | `21-14-08` |
-| `{timestamp}` | `{date}_{time}` | `2026-12-31_21-14-08` |
-| `{kind}` | `clip<N>` (`N` = slot duration in seconds at save time) or `recording` | `clip15`, `recording` |
-
-- Default: `{game}_{date}_{time}_{kind}` → `Valorant_2026-12-31_21-14-08_clip15.mp4`.
-- Example: `{date}_{game}_{kind}` → `2026-12-31_Valorant_clip15.mp4`; `Clips-{timestamp}-{game}-{kind}` → `Clips-2026-12-31_21-14-08-Valorant-clip15.mp4`.
-- Edit it in **Settings → File names** or in the wizard's **Folder** step. Both show a live preview; the wizard preview shows a clip name, a long-recording name and the sidecar.
-- Validation: non-empty, at most 120 characters, only known tokens (no unknown `{...}`, no stray `{` or `}`), no `\ / : * ? " < > |` or control characters, no trailing dot/space, no reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). The expanded name must satisfy the same limits.
-- Invalid patterns are rejected on Save and on the wizard's Ready step with the reason shown; a hand-edited `config.json` with a bad pattern falls back to the default on load.
-
-## Resource use
-
-The live chips in the title bar show real numbers every 0.5 s: CPU is Starry plus FFmpeg divided by total logical CPUs; RAM is Starry plus FFmpeg working set. Idle working sets of both Starry and the capture child are trimmed every 8 seconds (`SetProcessWorkingSetSize`) so pages that are not in use do not sit in RAM.
-
-Measured on the build machine (24 logical CPUs, 2560×1440 primary display, 1080p60 capture, `h264_amf` + `vpp_amf`, 20 Mbps, default clip slots):
-
-- **Live GUI, idle/capturing on Home** (sampled every second): CPU **avg 0.74%**, max 2.78% on redraw/save bursts; RAM **avg 33.2 MB total**, max 36.9 MB (Starry ~12–16 MB + FFmpeg ~18–20 MB).
-- **Self-test steady state** (fresh capture process, 8 samples over ~8 s): CPU **avg 0.70%**; RAM **116.3 MB** before the trim cadence settles.
-
-Both targets are met: CPU stays under 1.5% average and total RAM stays well under 200 MB while idle or capturing.
-
-## Audio
-
-- **Desktop audio (system loopback)** is captured natively via WASAPI at 48 kHz stereo, i16, kept in an in-memory ring sized from the longest clip slot (max clip + 10 s, clamped 30–315 s), and muxed into clips/recordings as AAC 160 kbps stereo.
-- **Silent desktop:** Windows loopback delivers no packets while nothing is playing, so the ring's timeline clock is seeded when loopback capture starts. Reading from the ring then returns silence for gaps, which means clips and recordings made during silence still carry a silent AAC stereo track (`has_audio: true`) instead of losing the audio stream.
-- **Long recordings** stream the ring to `audio.pcm` in the staging folder while video is captured. On stop the dumper waits up to 1.2 s for the loopback clock to reach the last video boundary and pads any remaining silence, so audio and video lengths match even when the desktop went quiet before the stop.
-- **Microphone is not part of v1.** Settings states this explicitly ("Desktop loopback only — microphone capture is not part of v1"). Only system audio is recorded.
-
-## Self-test
-
-Run the end-to-end check (starts capture, plays a 440 Hz test tone through FFmpeg, saves a 4 s clip and a 5 s recording, verifies both with ffprobe, checks audio is non-silent, samples CPU/RAM, scans the library). The clip uses the default pattern and the recording is saved through a non-default pattern (`{date}_{game}_{kind}`) so custom file naming is exercised through the whole remux and library path:
-
-```powershell
-Start-Process .\dist\Starry\Starry.exe -ArgumentList --selftest -Wait -PassThru | Select-Object ExitCode
-Get-Content "$env:TEMP\starry-selftest.log"
-```
-
-`Starry.exe` is a GUI-subsystem binary, so run it with `Start-Process -Wait` (a plain `&` call returns immediately). Exit code 0 and `SELFTEST PASS` in the log mean everything passed. The log also prints per-sample CPU/RAM and the steady-state summary. Temporary files go to `%TEMP%\starry-selftest\`.
-
-## FFmpeg
-
-Starry ships with FFmpeg 9.1 essentials (`ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`) beside the exe. Lookup order: `ffmpeg_path` in Settings, `STARRY_FFMPEG` env var, next to `Starry.exe`, `PATH`. If no usable FFmpeg or encoder is found, Home shows **Capture is offline** with the real reason and **Retry capture** / **Open settings** buttons.
+| Config | `%APPDATA%\Starry\config.json` | `$XDG_CONFIG_HOME/starry/config.json` or `~/.config/starry/config.json` |
+| Data (log, staging) | `%LOCALAPPDATA%\Starry` | `$XDG_DATA_HOME/starry` or `~/.local/share/starry` |
+| Clips | `%USERPROFILE%\Videos\Starry Clips` | `~/Videos/Starry Clips` |
+| Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Starry` | `~/.config/autostart/starry.desktop` |
 
 ## Build from source
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
+Requires Rust (stable). Windows needs the GNU or MSVC toolchain plus a linker, and FFmpeg binaries for packaging.
+
+```
+cargo build --release
 ```
 
-Needs Rust (stable, MSVC toolchain), the `cargo` bin and the MinGW/linker `bin` on PATH (the script prepends `C:\Users\starb\Tools\mingw64\bin` and `%USERPROFILE%\.cargo\bin`), and FFmpeg binaries in `FFMPEG_BIN` (defaults to the machine's `C:\Users\starb\Tools\ffmpeg\ffmpeg-9.1-essentials_build\bin`). Output refreshes `dist\Starry\` and `dist\Starry-Setup.zip`.
+- **Windows package:** `powershell -ExecutionPolicy Bypass -File .\build.ps1` (set `FFMPEG_BIN` or `-FfmpegBin` if FFmpeg isn't at the default path). It refreshes `dist\Starry\` and `dist\Starry-Setup.zip`.
+- **Linux package:** `bash build-linux.sh` on a Linux host with `pkg-config`, `libgtk-3-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, `libwayland-dev`. Output: `dist/Starry-Linux-x86_64.tar.gz`.
+- **CI:** pushing a `v*` tag builds the Linux tarball on `ubuntu-24.04` and attaches it to that GitHub release (`.github/workflows/release.yml`). It can also be run manually for an existing tag.
+- **Selftest:** `Starry.exe --selftest` (Windows) or `./Starry --selftest` (Linux). Needs FFmpeg/ffprobe on PATH or configured; exits 0 on pass.
+
+## Notes
+
+- Microphones are never recorded; audio is the system output only.
+- Sidecars are plain JSON (`kind`, duration, start time, source app label, codec info) and are ignored by players.
+- Windows screen capture uses DXGI Desktop Duplication; if the desktop is fully static FFmpeg slows to a trickle, which is normal.
+- Linux runtime behaviour (PulseAudio monitor, x11grab, XGrabKey) is built and packaged in CI; if `parec` is missing the audio chip reports the exact error rather than failing silently.

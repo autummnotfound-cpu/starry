@@ -1,21 +1,29 @@
-use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+#[cfg(windows)]
 use std::time::Duration;
+
+use crate::platform::{qpc_freq, qpc_now};
+
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::ptr::null_mut;
+#[cfg(windows)]
 use windows::core::GUID;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -25,8 +33,11 @@ pub const RING_SECONDS: u64 = 75;
 pub const MIN_RING_SECONDS: u64 = 30;
 pub const MAX_RING_SECONDS: u64 = 315;
 /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, declared locally so no extra feature flag is needed.
+#[cfg(windows)]
 const IEEE_FLOAT_GUID: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa00389b71);
+#[cfg(windows)]
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+#[cfg(windows)]
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 #[derive(Clone, Debug, Default)]
@@ -35,22 +46,6 @@ pub enum AudioStatus {
     Starting,
     Running(String),
     Error(String),
-}
-
-fn qpc_now() -> i64 {
-    unsafe {
-        let mut v = 0i64;
-        let _ = QueryPerformanceCounter(&mut v);
-        v
-    }
-}
-
-fn qpc_freq() -> i64 {
-    unsafe {
-        let mut v = 0i64;
-        let _ = QueryPerformanceFrequency(&mut v);
-        v.max(1)
-    }
 }
 
 fn round_div(num: i128, den: i128) -> i64 {
@@ -388,6 +383,9 @@ impl Drop for AudioService {
     }
 }
 
+// ---------------------------------------------------------------- Windows (WASAPI loopback)
+
+#[cfg(windows)]
 struct Resampler {
     step: f64,
     pos: f64,
@@ -395,6 +393,7 @@ struct Resampler {
     passthrough: bool,
 }
 
+#[cfg(windows)]
 impl Resampler {
     fn new(in_rate: u32) -> Self {
         Self {
@@ -438,6 +437,7 @@ impl Resampler {
     }
 }
 
+#[cfg(windows)]
 fn sample24(b: &[u8], frame: usize, ch: usize, channels: usize) -> f32 {
     let o = (frame * channels + ch) * 3;
     if o + 2 >= b.len() {
@@ -449,6 +449,7 @@ fn sample24(b: &[u8], frame: usize, ch: usize, channels: usize) -> f32 {
 
 /// Convert one raw WASAPI packet to interleaved stereo f32. Multichannel mixes keep
 /// the first two channels; mono is duplicated.
+#[cfg(windows)]
 unsafe fn convert_packet(
     data: *const u8,
     frames: usize,
@@ -515,6 +516,7 @@ unsafe fn convert_packet(
     out
 }
 
+#[cfg(windows)]
 unsafe fn run_loopback(
     ring: Arc<Mutex<AudioRing>>,
     status: Arc<Mutex<AudioStatus>>,
@@ -635,4 +637,97 @@ unsafe fn run_loopback(
 
     let _ = client.Stop();
     Ok(())
+}
+
+// ---------------------------------------------------------------- Linux (PulseAudio / PipeWire monitor)
+
+/// Record the default sink's monitor with `parec` (ships with pulseaudio-utils
+/// and PipeWire's pulse compatibility layer). The monitor stream is continuous
+/// even while the desktop is silent, so every chunk maps to a wall-clock span
+/// of the ring; `qpc` stamps are derived from a running frame counter anchored
+/// once at start, which keeps the timeline gap-free.
+#[cfg(target_os = "linux")]
+unsafe fn run_loopback(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    _freq: i64,
+) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("parec")
+        .args([
+            "--device=@DEFAULT_MONITOR@",
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=2",
+            "--raw",
+            "--latency-msec=40",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "could not start parec (install pulseaudio-utils or pipewire-pulse): {e}"
+            )
+        })?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("parec stdout unavailable".into());
+    };
+
+    let freq = qpc_freq();
+    let anchor = qpc_now();
+    ring.lock().unwrap().seed_anchor(anchor);
+    {
+        let mut st = status.lock().unwrap();
+        *st = AudioStatus::Running(format!(
+            "{} Hz · {} ch · s16le (PulseAudio monitor)",
+            SAMPLE_RATE, CHANNELS
+        ));
+    }
+
+    let mut pending: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut raw = [0u8; 16 * 1024];
+    let mut frames_written: u64 = 0;
+    let result: Result<(), String> = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        let n = match stdout.read(&mut raw) {
+            Ok(0) => {
+                break Err(
+                    "parec ended — no PulseAudio/PipeWire monitor source available".into()
+                );
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(format!("read from parec: {e}")),
+        };
+        pending.extend_from_slice(&raw[..n]);
+        let frames = pending.len() / (CHANNELS * 2);
+        if frames == 0 {
+            continue;
+        }
+        let used = frames * CHANNELS * 2;
+        let mut samples = Vec::with_capacity(frames * CHANNELS);
+        for chunk in pending[..used].chunks_exact(4) {
+            let l = i16::from_le_bytes([chunk[0], chunk[1]]);
+            let r = i16::from_le_bytes([chunk[2], chunk[3]]);
+            samples.push(l as f32 / 32_768.0);
+            samples.push(r as f32 / 32_768.0);
+        }
+        let qpc = anchor + ((frames_written as i128 * freq as i128) / SAMPLE_RATE as i128) as i64;
+        ring.lock().unwrap().write_packet(qpc, &samples);
+        frames_written += frames as u64;
+        pending.drain(..used);
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }

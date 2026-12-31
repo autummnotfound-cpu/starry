@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Starry
+Comment=1080p60 instant replay clipper
+Exec=Starry
+Terminal=false
+Categories=AudioVideo;Video;Utility;
+Keywords=clip;replay;recorder;capture;screen;
