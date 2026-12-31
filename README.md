@@ -33,6 +33,19 @@ sudo apt install ffmpeg pulseaudio-utils x11-utils
 - `pulseaudio-utils` — `parec` for recording what your speakers play (on PipeWire, install `pipewire-pulse`; its Pulse compatibility layer provides `parec` as well)
 - `x11-utils` — `xprop`, used to name the focused app in clip metadata
 
+On Arch-based distros (tested instructions for **CachyOS**):
+
+```
+sudo pacman -S --needed ffmpeg libpulse xorg-xprop gtk3
+```
+
+- `ffmpeg` — capture and H.264 encoding (CPU fallback works out of the box; NVIDIA/Intel hardware encoding is picked automatically when the drivers expose it)
+- `libpulse` — provides `parec`; works through PipeWire's Pulse layer, which CachyOS runs by default
+- `xorg-xprop` — the app label helper
+- `gtk3` — needed for the "choose folder" dialog
+
+CachyOS's KDE Plasma defaults to Wayland. At the SDDM login screen pick the **Plasma (X11)** session (if it isn't listed, install `plasma-x11-session`, then reboot). Under Wayland the window opens and audio works, but global hotkeys don't fire outside the app and screen capture fails — that is a Wayland restriction, not a Starry bug. The Linux build also has one logical display: it grabs the whole X screen and scales it to 1080p60.
+
 **Session requirements:** run Starry under **X11**, or under **XWayland** with global shortcuts permitted. Global hotkeys use `XGrabKey` on the X display and capture uses `x11grab`, so a pure Wayland session does not expose either. On GNOME Wayland, log into "Ubuntu on Xorg" (or equivalent). On KDE Plasma Wayland, XWayland apps may not receive global grabs unless the compositor allows them; an X11 session is the reliable choice.
 
 Linux specifics:
