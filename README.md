@@ -115,7 +115,7 @@ cargo build --release
 
 - **Windows package:** `powershell -ExecutionPolicy Bypass -File .\build.ps1` (set `FFMPEG_BIN` or `-FfmpegBin` if FFmpeg isn't at the default path). It refreshes `dist\Starry\` and `dist\Starry-Setup.zip`.
 - **Linux package:** `bash build-linux.sh` on a Linux host with `pkg-config`, `libgtk-3-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, `libwayland-dev`. Output: `dist/Starry-Linux-x86_64.tar.gz`.
-- **CI:** pushing a `v*` tag builds the Linux tarball on `ubuntu-24.04` and attaches it to that GitHub release (`.github/workflows/release.yml`). It can also be run manually for an existing tag.
+- **CI:** pushing a `v*` tag runs the unit tests (`cargo test --release --locked`), builds the Linux tarball on `ubuntu-24.04`, and attaches it to that GitHub release (`.github/workflows/release.yml`). It can also be run manually for an existing tag.
 - **Selftest:** `Starry.exe --selftest` (Windows) or `./Starry --selftest` (Linux). Needs FFmpeg/ffprobe on PATH or configured; exits 0 on pass.
 
 ## Notes
@@ -124,3 +124,7 @@ cargo build --release
 - Sidecars are plain JSON (`kind`, duration, start time, source app label, codec info) and are ignored by players.
 - Windows screen capture uses DXGI Desktop Duplication; if the desktop is fully static FFmpeg slows to a trickle, which is normal.
 - Linux runtime behaviour (PulseAudio monitor, x11grab, XGrabKey) is built and packaged in CI; if `parec` is missing the audio chip reports the exact error rather than failing silently.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

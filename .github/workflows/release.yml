@@ -36,6 +36,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Run unit tests
+        run: cargo test --release --locked
+
       - name: Build and package
         run: bash build-linux.sh
 
