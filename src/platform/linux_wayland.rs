@@ -843,9 +843,15 @@ fn classify_bind_error(e: &ashpd::Error) -> BindErrorKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PortalBindOutcome {
-    Done,
+/// Result of opening a fresh GlobalShortcuts session and binding the current
+/// bindings in it.
+enum FreshBind {
+    /// Session is alive for the event loop to listen on.
+    Bound(Session<GlobalShortcuts>),
+    /// Portal is usable but there is no session (nothing requestable, or the
+    /// bind dialog timed out and the session was dropped).
+    NoSession,
+    /// The portal itself failed; the caller falls back to X11.
     Unavailable,
 }
 
@@ -916,28 +922,19 @@ impl PortalShared {
     }
 }
 
-/// Portal Closed signal, mapped to `()` so its payload type stays internal.
-type ClosedStream = Pin<Box<dyn Stream<Item = ()> + Send>>;
+/// GlobalShortcuts Activated stream reduced to `Option<Hotkey>`.
+type ActivatedStream = Pin<Box<dyn Stream<Item = Option<Hotkey>> + Send>>;
 /// GlobalShortcuts ShortcutsChanged stream reduced to `(id, has_trigger)`.
 type ChangedStream = Pin<Box<dyn Stream<Item = Vec<(String, bool)>> + Send>>;
-
-fn pending_closed() -> ClosedStream {
-    Box::pin(futures_util::stream::pending())
-}
 
 fn pending_changed() -> ChangedStream {
     Box::pin(futures_util::stream::pending())
 }
 
-/// Close the current session (if any) and bind `reg.bindings` in a fresh one.
-/// One BindShortcuts per session, so a rebind never stacks prompts. Returns
-/// `Unavailable` when the portal itself failed (caller hands off to X11).
-async fn open_and_bind(
-    shared: &PortalShared,
-    reg: &mut Registration,
-    session: &mut Option<Session<GlobalShortcuts>>,
-    closed: &mut ClosedStream,
-) -> PortalBindOutcome {
+/// Bind `reg.bindings` in a newly created GlobalShortcuts session. One
+/// BindShortcuts per session, so a rebind never stacks prompts. Any previous
+/// session must already have been dropped or closed by the caller.
+async fn bind_fresh(shared: &PortalShared, reg: &mut Registration) -> FreshBind {
     let mut states = [HotkeyState::Failed; Hotkey::COUNT];
     let mut requested: Vec<NewShortcut> = Vec::new();
     let mut requested_hotkeys: Vec<(Hotkey, String)> = Vec::new();
@@ -965,18 +962,13 @@ async fn open_and_bind(
         requested_hotkeys.push((*hk, trigger));
     }
 
-    if let Some(old) = session.take() {
-        let _ = old.close().await;
-    }
-    *closed = pending_closed();
-
     if requested.is_empty() {
         reg.states = states;
         shared.publish(reg);
-        return PortalBindOutcome::Done;
+        return FreshBind::NoSession;
     }
 
-    let new_session = match shared
+    let session = match shared
         .proxy
         .create_session(CreateSessionOptions::default())
         .await
@@ -985,14 +977,14 @@ async fn open_and_bind(
         Err(_) => {
             reg.states = states;
             shared.publish(reg);
-            return PortalBindOutcome::Unavailable;
+            return FreshBind::Unavailable;
         }
     };
     let result = {
         let bind = tokio::time::timeout(
             BIND_TIMEOUT,
             shared.proxy.bind_shortcuts(
-                &new_session,
+                &session,
                 &requested,
                 None,
                 BindShortcutsOptions::default(),
@@ -1015,52 +1007,30 @@ async fn open_and_bind(
                 }
             }
             reg.states = states;
-            match new_session.receive_closed().await {
-                Ok(stream) => {
-                    *session = Some(new_session);
-                    *closed = Box::pin(stream.map(|_| ()));
-                    shared.publish(reg);
-                    PortalBindOutcome::Done
-                }
-                Err(_) => {
-                    let _ = new_session.close().await;
-                    shared.publish(reg);
-                    PortalBindOutcome::Unavailable
-                }
-            }
+            shared.publish(reg);
+            FreshBind::Bound(session)
         }
         Some(Err(e)) => match classify_bind_error(&e) {
             BindErrorKind::Cancelled => {
                 // Cancelled or portal-side refusal: requestable actions stay
                 // Failed, but the session is alive for a later rebind.
                 reg.states = states;
-                match new_session.receive_closed().await {
-                    Ok(stream) => {
-                        *session = Some(new_session);
-                        *closed = Box::pin(stream.map(|_| ()));
-                        shared.publish(reg);
-                        PortalBindOutcome::Done
-                    }
-                    Err(_) => {
-                        let _ = new_session.close().await;
-                        shared.publish(reg);
-                        PortalBindOutcome::Unavailable
-                    }
-                }
+                shared.publish(reg);
+                FreshBind::Bound(session)
             }
             BindErrorKind::Unavailable => {
-                let _ = new_session.close().await;
+                let _ = session.close().await;
                 reg.states = states;
                 shared.publish(reg);
-                PortalBindOutcome::Unavailable
+                FreshBind::Unavailable
             }
         },
         None => {
             // Bind dialog unanswered for BIND_TIMEOUT: drop the session.
-            let _ = new_session.close().await;
+            let _ = session.close().await;
             reg.states = states;
             shared.publish(reg);
-            PortalBindOutcome::Done
+            FreshBind::NoSession
         }
     }
 }
@@ -1068,9 +1038,111 @@ async fn open_and_bind(
 enum PortalEvent {
     Activated(Option<Hotkey>),
     Changed(Option<Vec<(String, bool)>>),
-    SessionClosed,
-    PortalGone,
     Cmd(Option<HotkeyCmd>),
+}
+
+/// How a session-scoped event loop ended.
+enum SessionExit {
+    /// Shutdown command received or the command channel closed.
+    Shutdown,
+    /// The portal's Activated stream ended (bus or portal gone).
+    PortalGone,
+    /// The compositor closed the portal session (share revoked, restart).
+    Closed,
+    /// Bindings changed, or a pending rebind came due on Resume: drop this
+    /// session and bind a fresh one.
+    Rebind,
+}
+
+/// Event loop for one live session. The session's `Closed` signal stream
+/// borrows the session, so both live here for the loop's duration; the caller
+/// rebinds through `bind_fresh` once this returns.
+async fn run_session(
+    shared: &PortalShared,
+    reg: &mut Registration,
+    session: Session<GlobalShortcuts>,
+    activated: &mut ActivatedStream,
+    changed: &mut ChangedStream,
+    cmd_rx: &mut UnboundedReceiver<HotkeyCmd>,
+) -> SessionExit {
+    let closed = match session.receive_closed().await {
+        Ok(s) => s,
+        Err(_) => return SessionExit::PortalGone,
+    };
+    tokio::pin!(closed);
+    let exit = loop {
+        let event = tokio::select! {
+            biased;
+            act = activated.next() => match act {
+                Some(hk) => PortalEvent::Activated(hk),
+                None => break SessionExit::PortalGone,
+            },
+            chg = changed.next() => PortalEvent::Changed(chg),
+            _ = closed.next() => break SessionExit::Closed,
+            cmd = cmd_rx.recv() => PortalEvent::Cmd(cmd),
+        };
+        match event {
+            PortalEvent::Activated(Some(hk)) => {
+                if !reg.suspended
+                    && reg.states[hk.index()] == HotkeyState::Active
+                    && shared.tx.send(hk).is_ok()
+                {
+                    (shared.wake)();
+                }
+            }
+            PortalEvent::Activated(None) => {}
+            PortalEvent::Changed(Some(shortcuts)) => {
+                if apply_shortcuts_changed(&mut reg.states, &shortcuts, reg.suspended) {
+                    shared.publish(reg);
+                    (shared.wake)();
+                }
+            }
+            PortalEvent::Changed(None) => {
+                *changed = pending_changed();
+            }
+            PortalEvent::Cmd(cmd) => match cmd {
+                None | Some(HotkeyCmd::Shutdown) => break SessionExit::Shutdown,
+                Some(HotkeyCmd::Bind(new_bindings)) => {
+                    reg.bindings = new_bindings;
+                    if reg.suspended {
+                        // Applied on Resume so the bind dialog does not pop up
+                        // under the chord recorder.
+                        reg.rebind_pending = true;
+                        reg.states = [HotkeyState::Paused; Hotkey::COUNT];
+                        shared.publish(reg);
+                    } else {
+                        reg.rebind_pending = false;
+                        break SessionExit::Rebind;
+                    }
+                }
+                Some(HotkeyCmd::Suspend) => {
+                    if !reg.suspended {
+                        reg.suspended = true;
+                        reg.states = pause_states(&reg.states);
+                        shared.publish(reg);
+                    }
+                }
+                Some(HotkeyCmd::Resume) => {
+                    if reg.suspended {
+                        reg.suspended = false;
+                        // Only rebind when bindings actually changed while
+                        // suspended; a cancelled bind dialog must not pop up
+                        // again every time chord capture ends.
+                        if reg.rebind_pending {
+                            reg.rebind_pending = false;
+                            break SessionExit::Rebind;
+                        }
+                        reg.states = resume_states(&reg.states);
+                        shared.publish(reg);
+                    }
+                }
+            },
+        }
+    };
+    if matches!(exit, SessionExit::Shutdown | SessionExit::Rebind) {
+        let _ = session.close().await;
+    }
+    exit
 }
 
 async fn portal_shortcuts_loop(
@@ -1084,12 +1156,11 @@ async fn portal_shortcuts_loop(
         Ok(p) => p,
         Err(_) => return PortalRun::Unavailable(cmd_rx, initial),
     };
-    let activated_stream = match proxy.receive_activated().await {
-        Ok(s) => s,
+    let mut activated: ActivatedStream = match proxy.receive_activated().await {
+        Ok(s) => Box::pin(s.map(|a| hotkey_from_shortcut_id(a.shortcut_id()))),
         Err(_) => return PortalRun::Unavailable(cmd_rx, initial),
     };
-    tokio::pin!(activated_stream);
-    let mut changed_stream: ChangedStream = match proxy.receive_shortcuts_changed().await {
+    let mut changed: ChangedStream = match proxy.receive_shortcuts_changed().await {
         Ok(s) => Box::pin(s.map(|c| {
             c.shortcuts()
                 .iter()
@@ -1117,128 +1188,105 @@ async fn portal_shortcuts_loop(
         suspended: false,
         rebind_pending: false,
     };
-    let mut session: Option<Session<GlobalShortcuts>> = None;
-    let mut closed: ClosedStream = pending_closed();
 
     // Initial bind: the portal shows its shortcut permission dialog once.
-    if has_requestable(&reg.bindings) {
-        if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
-            == PortalBindOutcome::Unavailable
-        {
-            return PortalRun::Unavailable(cmd_rx, reg.bindings);
+    let mut session: Option<Session<GlobalShortcuts>> = if has_requestable(&reg.bindings) {
+        match bind_fresh(&shared, &mut reg).await {
+            FreshBind::Bound(s) => Some(s),
+            FreshBind::NoSession => None,
+            FreshBind::Unavailable => return PortalRun::Unavailable(cmd_rx, reg.bindings),
         }
     } else {
         shared.publish(&reg);
-    }
+        None
+    };
 
     loop {
-        let event = tokio::select! {
-            biased;
-            act = activated_stream.next() => match act {
-                Some(a) => PortalEvent::Activated(hotkey_from_shortcut_id(a.shortcut_id())),
-                None => PortalEvent::PortalGone,
-            },
-            chg = changed_stream.next() => PortalEvent::Changed(chg),
-            _ = closed.next() => PortalEvent::SessionClosed,
-            cmd = cmd_rx.recv() => PortalEvent::Cmd(cmd),
-        };
-        match event {
-            PortalEvent::Activated(Some(hk)) => {
-                if !reg.suspended
-                    && reg.states[hk.index()] == HotkeyState::Active
-                    && shared.tx.send(hk).is_ok()
-                {
-                    (shared.wake)();
+        if let Some(s) = session.take() {
+            let exit =
+                run_session(&shared, &mut reg, s, &mut activated, &mut changed, &mut cmd_rx).await;
+            match exit {
+                SessionExit::Shutdown => return PortalRun::Finished,
+                SessionExit::PortalGone => return PortalRun::Unavailable(cmd_rx, reg.bindings),
+                SessionExit::Rebind => {
+                    session = match bind_fresh(&shared, &mut reg).await {
+                        FreshBind::Bound(s) => Some(s),
+                        FreshBind::NoSession => None,
+                        FreshBind::Unavailable => return PortalRun::Unavailable(cmd_rx, reg.bindings),
+                    };
                 }
-            }
-            PortalEvent::Activated(None) => {}
-            PortalEvent::Changed(Some(shortcuts)) => {
-                if apply_shortcuts_changed(&mut reg.states, &shortcuts, reg.suspended) {
-                    shared.publish(&reg);
-                    (shared.wake)();
-                }
-            }
-            PortalEvent::Changed(None) => {
-                changed_stream = pending_changed();
-            }
-            PortalEvent::SessionClosed => {
-                // The compositor ended the session (share revoked, portal
-                // restarted). Rebuild it and bind the current chords again.
-                session = None;
-                closed = pending_closed();
-                if reg.suspended {
-                    reg.rebind_pending = true;
-                    reg.states = [HotkeyState::Paused; Hotkey::COUNT];
-                    shared.publish(&reg);
-                    (shared.wake)();
-                } else {
-                    reg.rebind_pending = false;
-                    if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
-                        == PortalBindOutcome::Unavailable
-                    {
-                        return PortalRun::Unavailable(cmd_rx, reg.bindings);
-                    }
-                    (shared.wake)();
-                }
-            }
-            PortalEvent::PortalGone => {
-                if let Some(s) = session.take() {
-                    let _ = s.close().await;
-                }
-                return PortalRun::Unavailable(cmd_rx, reg.bindings);
-            }
-            PortalEvent::Cmd(cmd) => match cmd {
-                None | Some(HotkeyCmd::Shutdown) => {
-                    if let Some(s) = session.take() {
-                        let _ = s.close().await;
-                    }
-                    return PortalRun::Finished;
-                }
-                Some(HotkeyCmd::Bind(new_bindings)) => {
-                    reg.bindings = new_bindings;
+                SessionExit::Closed => {
+                    // The compositor ended the session (share revoked, portal
+                    // restarted). Rebuild it and bind the current chords again.
                     if reg.suspended {
-                        // Applied on Resume so the bind dialog does not
-                        // pop up under the chord recorder.
                         reg.rebind_pending = true;
                         reg.states = [HotkeyState::Paused; Hotkey::COUNT];
                         shared.publish(&reg);
+                        (shared.wake)();
                     } else {
                         reg.rebind_pending = false;
-                        if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
-                            == PortalBindOutcome::Unavailable
-                        {
-                            return PortalRun::Unavailable(cmd_rx, reg.bindings);
-                        }
+                        session = match bind_fresh(&shared, &mut reg).await {
+                            FreshBind::Bound(s) => Some(s),
+                            FreshBind::NoSession => None,
+                            FreshBind::Unavailable => {
+                                return PortalRun::Unavailable(cmd_rx, reg.bindings)
+                            }
+                        };
+                        (shared.wake)();
                     }
                 }
-                Some(HotkeyCmd::Suspend) => {
-                    if !reg.suspended {
-                        reg.suspended = true;
-                        reg.states = pause_states(&reg.states);
+            }
+            continue;
+        }
+
+        // No live session: commands are all that is left to process.
+        match cmd_rx.recv().await {
+            None | Some(HotkeyCmd::Shutdown) => return PortalRun::Finished,
+            Some(HotkeyCmd::Bind(new_bindings)) => {
+                reg.bindings = new_bindings;
+                if reg.suspended {
+                    // Applied on Resume so the bind dialog does not pop up
+                    // under the chord recorder.
+                    reg.rebind_pending = true;
+                    reg.states = [HotkeyState::Paused; Hotkey::COUNT];
+                    shared.publish(&reg);
+                } else {
+                    reg.rebind_pending = false;
+                    session = match bind_fresh(&shared, &mut reg).await {
+                        FreshBind::Bound(s) => Some(s),
+                        FreshBind::NoSession => None,
+                        FreshBind::Unavailable => return PortalRun::Unavailable(cmd_rx, reg.bindings),
+                    };
+                }
+            }
+            Some(HotkeyCmd::Suspend) => {
+                if !reg.suspended {
+                    reg.suspended = true;
+                    reg.states = pause_states(&reg.states);
+                    shared.publish(&reg);
+                }
+            }
+            Some(HotkeyCmd::Resume) => {
+                if reg.suspended {
+                    reg.suspended = false;
+                    // There is no session to resume, so a pending bind or any
+                    // requestable binding opens a fresh session here; nothing
+                    // requestable just restores the displayed states.
+                    if reg.rebind_pending || has_requestable(&reg.bindings) {
+                        reg.rebind_pending = false;
+                        session = match bind_fresh(&shared, &mut reg).await {
+                            FreshBind::Bound(s) => Some(s),
+                            FreshBind::NoSession => None,
+                            FreshBind::Unavailable => {
+                                return PortalRun::Unavailable(cmd_rx, reg.bindings)
+                            }
+                        };
+                    } else {
+                        reg.states = resume_states(&reg.states);
                         shared.publish(&reg);
                     }
                 }
-                Some(HotkeyCmd::Resume) => {
-                    if reg.suspended {
-                        reg.suspended = false;
-                        // Only rebind when bindings actually changed while
-                        // suspended or the session was lost; a cancelled bind
-                        // dialog must not pop up again every time chord capture
-                        // ends.
-                        if reg.rebind_pending || session.is_none() {
-                            reg.rebind_pending = false;
-                            if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
-                                == PortalBindOutcome::Unavailable
-                            {
-                                return PortalRun::Unavailable(cmd_rx, reg.bindings);
-                            }
-                        } else {
-                            reg.states = resume_states(&reg.states);
-                            shared.publish(&reg);
-                        }
-                    }
-                }
-            },
+            }
         }
     }
 }

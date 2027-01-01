@@ -700,10 +700,16 @@ fn run_loopback_pipewire(
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let chunk = match handle.receiver.recv_timeout(Duration::from_millis(100)) {
+        // The audio engine pushes samples into a tokio mpsc receiver, which
+        // has no blocking timeout; poll it and sleep briefly when idle so the
+        // stop flag is honoured within a few milliseconds.
+        let chunk = match handle.receiver.try_recv() {
             Ok(c) => c,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                 break Err("PipeWire audio stream ended (no default output sink to monitor)".into());
             }
         };
