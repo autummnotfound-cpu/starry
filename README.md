@@ -2,6 +2,10 @@
 
 1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player.
 
+## What's new in v1.2.1
+
+- **Linux capture fixed on FFmpeg 9**: dropped the input-side `-thread_queue_size` flag from the x11grab command. FFmpeg 9 made that option muxer-only and rejects it before `-i` ("cannot be applied to input url"), which broke the capture test and every capture start on Linux with FFmpeg 9 (exit code 234). Older FFmpeg versions accepted it; leaving it out works on both.
+
 ## What's new in v1.2.0
 
 - **Setup wizard fits 1180×760**: fixed-height card so all five steps show in full without scrolling or a hidden footer; tighter spacing and compaction on Capture, Folder and Ready; the Capture test result now sits beside the preview in a fixed-geometry block (recorded length, encode time, file size, encoder). The footer tagline stays visible on every step.

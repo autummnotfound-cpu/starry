@@ -1023,11 +1023,10 @@ pub fn capture_input_args(monitor: u32, _encoder: &str) -> Vec<String> {
         .unwrap_or_else(|| ":0".into());
     let list = monitors();
     let m = list.get(monitor as usize).or_else(|| list.first());
-    // A deeper input queue keeps x11grab from dropping frames when the X
-    // server stalls briefly (compositor hiccup, resolution change).
+    // No input-side -thread_queue_size: FFmpeg 9 made it a muxer-only option
+    // and rejects it before -i ("cannot be applied to input url"). Older
+    // FFmpeg versions accepted it, so leaving it out is the portable choice.
     let mut args: Vec<String> = vec![
-        "-thread_queue_size".into(),
-        "1024".into(),
         "-f".into(),
         "x11grab".into(),
         "-framerate".into(),
@@ -1237,5 +1236,17 @@ mod tests {
         assert!(parse_monitor_line("Monitors: 1").is_none());
         assert!(parse_monitor_line(" 0: +*DP-1 unknown").is_none());
         assert!(parse_monitor_line(" 0: +*DP-1 0/0x1440/336+0+0 DP-1").is_none());
+    }
+
+    #[test]
+    fn capture_args_keep_input_options_before_input() {
+        let args = capture_input_args(0, "libx264");
+        let i = args.iter().position(|a| a == "-i").expect("-i present");
+        assert_eq!(&args[i + 1..], &[args[i + 1].clone()], "only the input URL follows -i");
+        assert!(args[..i].windows(2).any(|w| w[0] == "-f" && w[1] == "x11grab"));
+        assert!(
+            !args.iter().any(|a| a == "-thread_queue_size"),
+            "FFmpeg 9 treats thread_queue_size as muxer-only and rejects it before -i"
+        );
     }
 }
