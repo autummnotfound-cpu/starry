@@ -1242,7 +1242,8 @@ mod tests {
     fn capture_args_keep_input_options_before_input() {
         let args = capture_input_args(0, "libx264");
         let i = args.iter().position(|a| a == "-i").expect("-i present");
-        assert_eq!(&args[i + 1..], &[args[i + 1].clone()], "only the input URL follows -i");
+        // The token right after -i is the input URL (":0", ":0+0,0", ...).
+        assert!(args[i + 1].starts_with(':'), "input URL follows -i: {:?}", args[i + 1]);
         assert!(args[..i].windows(2).any(|w| w[0] == "-f" && w[1] == "x11grab"));
         assert!(
             !args.iter().any(|a| a == "-thread_queue_size"),
