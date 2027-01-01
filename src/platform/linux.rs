@@ -2,7 +2,8 @@
 //! metrics, Xlib game labels, xrandr monitor discovery, xdg-open shell
 //! helpers, XDG autostart and system font discovery. Capture uses FFmpeg's
 //! x11grab and audio comes from the PulseAudio/PipeWire monitor (see
-//! `audio.rs`).
+//! `audio.rs`). On a Wayland session, capture and hotkeys route through the
+//! XDG desktop portals in `linux_wayland.rs` instead.
 
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_int, c_uint};
@@ -10,16 +11,19 @@ use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use x11_dl::xlib::{self, Xlib};
 
+use super::linux_wayland::{self, PortalRun};
 use super::{
-    parse_chord, Chord, Hotkey, HotkeyCmd, HotkeyState, HotkeyStatus, TrayEvent, TrayHandle,
-    TrayInfo, WakeFn,
+    parse_chord, CaptureInput, Chord, Hotkey, HotkeyCmd, HotkeyState, HotkeyStatus, TrayEvent,
+    TrayHandle, TrayInfo, WakeFn,
 };
 
 pub const FFMPEG_EXE: &str = "ffmpeg";
@@ -85,7 +89,7 @@ fn ensure_x_error_handler(xlib: &Xlib) {
 }
 
 /// X11 keysym name for an abstract key id (see `platform::KEY_TABLE`).
-fn keysym_name(id: u32) -> Option<String> {
+pub(super) fn keysym_name(id: u32) -> Option<String> {
     if (b'A' as u32..=b'Z' as u32).contains(&id) {
         return Some(((id as u8) as char).to_ascii_lowercase().to_string());
     }
@@ -248,7 +252,7 @@ impl<'a> Grabber<'a> {
 }
 
 pub struct HotkeyHandle {
-    tx: Sender<HotkeyCmd>,
+    tx: UnboundedSender<HotkeyCmd>,
     /// Write end of the self-pipe that wakes `poll` in the hotkey thread.
     wake_fd: Option<RawFd>,
     join: Option<JoinHandle<()>>,
@@ -271,7 +275,16 @@ impl Drop for HotkeyHandle {
     fn drop(&mut self) {
         self.send(HotkeyCmd::Shutdown);
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            // The Wayland portal loop may be waiting on a BindShortcuts dialog
+            // for up to BIND_TIMEOUT; never stall app shutdown on it. The
+            // thread owns its state and dies with the process.
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while !j.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if j.is_finished() {
+                let _ = j.join();
+            }
         }
         if let Some(fd) = self.wake_fd.take() {
             unsafe {
@@ -291,7 +304,7 @@ pub fn spawn_hotkey_thread(
     status: Arc<Mutex<HotkeyStatus>>,
     wake: WakeFn,
 ) -> HotkeyHandle {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyCmd>();
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HotkeyCmd>();
     // Self-pipe: both ends non-blocking and close-on-exec so ffmpeg/ffplay
     // children never inherit them.
     let mut raw = [0 as c_int; 2];
@@ -319,164 +332,193 @@ pub fn spawn_hotkey_thread(
     };
     let st = status;
     let join = thread::spawn(move || {
-        let opened = Xlib::open().ok().and_then(|xlib| {
-            let dpy = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
-            if dpy.is_null() {
-                None
-            } else {
-                Some((xlib, dpy))
-            }
-        });
-        let Some((xlib, dpy)) = opened else {
-            if let Ok(mut guard) = st.lock() {
-                guard.state = [HotkeyState::Failed; Hotkey::COUNT];
-                guard.ready = true;
-            }
-            if let Some(fd) = read_fd {
-                unsafe {
-                    let _ = libc::close(fd);
-                }
-            }
-            return;
-        };
-        unsafe {
-            ensure_x_error_handler(&xlib);
-            let root = (xlib.XDefaultRootWindow)(dpy);
-            let mut g = Grabber {
-                xlib: &xlib,
-                dpy,
-                root,
-                grabs: Vec::new(),
-            };
-            let mut bindings = initial;
-            g.grab_all(&bindings, &st);
-            let mut suspended = false;
-            let mut running = true;
-            let mut ev: xlib::XEvent = std::mem::zeroed();
-            let lock_mask = xlib::LockMask | xlib::Mod2Mask;
-            let xfd = (xlib.XConnectionNumber)(dpy);
-            let mut pfds = [
-                libc::pollfd {
-                    fd: xfd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: read_fd.unwrap_or(-1),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            while running {
-                loop {
-                    match cmd_rx.try_recv() {
-                        Ok(HotkeyCmd::Bind(new_bindings)) => {
-                            g.ungrab_all();
-                            bindings = new_bindings;
-                            if suspended {
-                                let mut guard = st.lock().unwrap();
-                                guard.state = [HotkeyState::Paused; Hotkey::COUNT];
-                                guard.ready = true;
-                                guard.suspended = true;
-                            } else {
-                                g.grab_all(&bindings, &st);
-                            }
-                        }
-                        Ok(HotkeyCmd::Suspend) => {
-                            if !suspended {
-                                suspended = true;
-                                g.ungrab_all();
-                                let mut guard = st.lock().unwrap();
-                                guard.suspended = true;
-                                for s in guard.state.iter_mut() {
-                                    if *s == HotkeyState::Active {
-                                        *s = HotkeyState::Paused;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(HotkeyCmd::Resume) => {
-                            if suspended {
-                                suspended = false;
-                                g.grab_all(&bindings, &st);
-                            }
-                        }
-                        Ok(HotkeyCmd::Shutdown) => {
-                            running = false;
-                            break;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            running = false;
-                            break;
+        if linux_wayland::wayland_session() {
+            match linux_wayland::run_portal_shortcuts(cmd_rx, initial, &st, &tx, &wake) {
+                PortalRun::Finished => {
+                    if let Some(fd) = read_fd {
+                        unsafe {
+                            let _ = libc::close(fd);
                         }
                     }
+                    return;
                 }
-                if !running {
-                    break;
-                }
-                while (xlib.XPending)(dpy) > 0 {
-                    (xlib.XNextEvent)(dpy, &mut ev);
-                    // KeyRelease is ignored on purpose: auto-repeat is debounced
-                    // in the app so a held key cannot fire the same action twice
-                    // within one repeat window.
-                    if ev.type_ == xlib::KeyPress {
-                        let key = &ev.key;
-                        let state = (key.state & !lock_mask) as c_uint;
-                        let code = key.keycode as u8;
-                        if let Some(reg) = g
-                            .grabs
-                            .iter()
-                            .find(|r| r.keycode == code && r.mods == state)
-                        {
-                            if !suspended && tx.send(reg.hk).is_ok() {
-                                wake();
-                            }
-                        }
-                    }
-                }
-                pfds[0].revents = 0;
-                pfds[1].revents = 0;
-                // With no self-pipe the loop falls back to a 50 ms timeout.
-                let timeout = if read_fd.is_some() { -1 } else { 50 };
-                let n = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
-                if n < 0 {
-                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                        continue;
-                    }
-                    break;
-                }
-                if pfds[1].revents & libc::POLLIN != 0 {
-                    let mut buf = [0u8; 64];
-                    loop {
-                        let r = libc::read(
-                            pfds[1].fd,
-                            buf.as_mut_ptr() as *mut c_void,
-                            buf.len(),
-                        );
-                        if r <= 0 {
-                            break;
-                        }
-                    }
-                }
-                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    // X server connection is gone; nothing left to grab.
-                    break;
+                PortalRun::Unavailable(cmd_rx, initial) => {
+                    x11_hotkey_loop(cmd_rx, read_fd, initial, st, tx, wake);
                 }
             }
-            g.ungrab_all();
-            let _ = (xlib.XCloseDisplay)(dpy);
-        }
-        if let Some(fd) = read_fd {
-            unsafe {
-                let _ = libc::close(fd);
-            }
+        } else {
+            x11_hotkey_loop(cmd_rx, read_fd, initial, st, tx, wake);
         }
     });
     HotkeyHandle {
         tx: cmd_tx,
         wake_fd: write_fd,
         join: Some(join),
+    }
+}
+
+/// X11 / XWayland hotkey loop: grabs every chord on the root window with
+/// XGrabKey and serves `poll(2)` on the X connection and the self-pipe.
+fn x11_hotkey_loop(
+    mut cmd_rx: UnboundedReceiver<HotkeyCmd>,
+    read_fd: Option<RawFd>,
+    initial: Vec<(Hotkey, String)>,
+    st: Arc<Mutex<HotkeyStatus>>,
+    tx: Sender<Hotkey>,
+    wake: WakeFn,
+) {
+    let opened = Xlib::open().ok().and_then(|xlib| {
+        let dpy = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
+        if dpy.is_null() {
+            None
+        } else {
+            Some((xlib, dpy))
+        }
+    });
+    let Some((xlib, dpy)) = opened else {
+        if let Ok(mut guard) = st.lock() {
+            guard.state = [HotkeyState::Failed; Hotkey::COUNT];
+            guard.ready = true;
+        }
+        if let Some(fd) = read_fd {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+        return;
+    };
+    unsafe {
+        ensure_x_error_handler(&xlib);
+        let root = (xlib.XDefaultRootWindow)(dpy);
+        let mut g = Grabber {
+            xlib: &xlib,
+            dpy,
+            root,
+            grabs: Vec::new(),
+        };
+        let mut bindings = initial;
+        g.grab_all(&bindings, &st);
+        let mut suspended = false;
+        let mut running = true;
+        let mut ev: xlib::XEvent = std::mem::zeroed();
+        let lock_mask = xlib::LockMask | xlib::Mod2Mask;
+        let xfd = (xlib.XConnectionNumber)(dpy);
+        let mut pfds = [
+            libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: read_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        while running {
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(HotkeyCmd::Bind(new_bindings)) => {
+                        g.ungrab_all();
+                        bindings = new_bindings;
+                        if suspended {
+                            let mut guard = st.lock().unwrap();
+                            guard.state = [HotkeyState::Paused; Hotkey::COUNT];
+                            guard.ready = true;
+                            guard.suspended = true;
+                        } else {
+                            g.grab_all(&bindings, &st);
+                        }
+                    }
+                    Ok(HotkeyCmd::Suspend) => {
+                        if !suspended {
+                            suspended = true;
+                            g.ungrab_all();
+                            let mut guard = st.lock().unwrap();
+                            guard.suspended = true;
+                            for s in guard.state.iter_mut() {
+                                if *s == HotkeyState::Active {
+                                    *s = HotkeyState::Paused;
+                                }
+                            }
+                        }
+                    }
+                    Ok(HotkeyCmd::Resume) => {
+                        if suspended {
+                            suspended = false;
+                            g.grab_all(&bindings, &st);
+                        }
+                    }
+                    Ok(HotkeyCmd::Shutdown) => {
+                        running = false;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        running = false;
+                        break;
+                    }
+                }
+            }
+            if !running {
+                break;
+            }
+            while (xlib.XPending)(dpy) > 0 {
+                (xlib.XNextEvent)(dpy, &mut ev);
+                // KeyRelease is ignored on purpose: auto-repeat is debounced
+                // in the app so a held key cannot fire the same action twice
+                // within one repeat window.
+                if ev.type_ == xlib::KeyPress {
+                    let key = &ev.key;
+                    let state = (key.state & !lock_mask) as c_uint;
+                    let code = key.keycode as u8;
+                    if let Some(reg) = g
+                        .grabs
+                        .iter()
+                        .find(|r| r.keycode == code && r.mods == state)
+                    {
+                        if !suspended && tx.send(reg.hk).is_ok() {
+                            wake();
+                        }
+                    }
+                }
+            }
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            // With no self-pipe the loop falls back to a 50 ms timeout.
+            let timeout = if read_fd.is_some() { -1 } else { 50 };
+            let n = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if pfds[1].revents & libc::POLLIN != 0 {
+                let mut buf = [0u8; 64];
+                loop {
+                    let r = libc::read(
+                        pfds[1].fd,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len(),
+                    );
+                    if r <= 0 {
+                        break;
+                    }
+                }
+            }
+            if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                // X server connection is gone; nothing left to grab.
+                break;
+            }
+        }
+        g.ungrab_all();
+        let _ = (xlib.XCloseDisplay)(dpy);
+    }
+    if let Some(fd) = read_fd {
+        unsafe {
+            let _ = libc::close(fd);
+        }
     }
 }
 
@@ -593,11 +635,19 @@ fn monitors() -> Vec<MonitorInfo> {
 }
 
 pub fn monitor_count() -> u32 {
+    if linux_wayland::wayland_session() {
+        // Portal ScreenCast records a single chosen monitor; the picker has
+        // exactly one entry.
+        return 1;
+    }
     monitors().len().max(1) as u32
 }
 
 /// Short label for a monitor picker entry, e.g. "Display 1 · DP-1".
 pub fn monitor_label(index: u32) -> String {
+    if linux_wayland::wayland_session() {
+        return format!("Display {} \u{00b7} System screen share", index + 1);
+    }
     let list = monitors();
     if let Some(m) = list.get(index as usize) {
         if !m.name.is_empty() {
@@ -608,28 +658,10 @@ pub fn monitor_label(index: u32) -> String {
 }
 
 /// Human-readable caveat about the session type, shown as a banner in the
-/// wizard and Settings. `None` when X11 is the only display server present.
+/// wizard and Settings. Wayland uses the XDG portals and X11 uses x11grab /
+/// XGrabKey, so only a session with no display server at all warns.
 pub fn session_warning() -> Option<String> {
-    let has = |k: &str| {
-        std::env::var(k)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-    };
-    match (has("DISPLAY"), has("WAYLAND_DISPLAY")) {
-        (false, true) => Some(
-            "Wayland session without XWayland: there is no X display to capture or hook hotkeys on. Enable XWayland or log into an X11 session, then restart Starry."
-                .into(),
-        ),
-        (false, false) => Some(
-            "No X display found (DISPLAY is not set). Start Starry inside a graphical X11 or XWayland session."
-                .into(),
-        ),
-        (true, true) => Some(
-            "Wayland session detected: Starry captures and hooks hotkeys through XWayland. Native Wayland windows may capture as black, and hotkeys only reach Starry while an XWayland window has focus."
-                .into(),
-        ),
-        _ => None,
-    }
+    linux_wayland::session_warning()
 }
 
 // ---------------------------------------------------------------- foreground app
@@ -1051,6 +1083,18 @@ pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,format=nv12"
             .into(),
     );
     args
+}
+
+/// Capture input for the current session: a portal ScreenCast + PipeWire
+/// feeder on Wayland, x11grab arguments on X11 / XWayland.
+pub fn capture_input(monitor: u32, encoder: &str) -> Result<CaptureInput, String> {
+    if linux_wayland::wayland_session() {
+        return linux_wayland::portal_capture_input(monitor, encoder);
+    }
+    Ok(CaptureInput {
+        args: capture_input_args(monitor, encoder),
+        feeder: None,
+    })
 }
 
 // ---------------------------------------------------------------- autostart (XDG)

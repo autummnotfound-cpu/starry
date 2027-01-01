@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds Starry for Linux and packs dist/Starry-Linux-x86_64.tar.gz.
 # Run on Linux (native or in CI) with Rust, pkg-config, libgtk-3-dev,
-# libxkbcommon-dev, libx11-dev, libxcb1-dev and libwayland-dev installed.
+# libxkbcommon-dev, libx11-dev, libxcb1-dev, libwayland-dev,
+# libpipewire-0.3-dev, libspa-0.2-dev, clang and libclang-dev installed.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$root"

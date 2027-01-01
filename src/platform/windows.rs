@@ -48,8 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    parse_chord, Chord, Hotkey, HotkeyCmd, HotkeyState, HotkeyStatus, TrayCmd, TrayEvent,
-    TrayHandle, TrayInfo, WakeFn,
+    parse_chord, CaptureInput, Chord, Hotkey, HotkeyCmd, HotkeyState, HotkeyStatus, TrayCmd,
+    TrayEvent, TrayHandle, TrayInfo, WakeFn,
 };
 
 pub const FFMPEG_EXE: &str = "ffmpeg.exe";
@@ -960,6 +960,16 @@ pub fn capture_input_args(monitor: u32, encoder: &str) -> Vec<String> {
         "-i".into(),
         filter_chain(monitor, encoder),
     ]
+}
+
+/// Windows captures through ddagrab, so FFmpeg opens the device itself and
+/// there is no feeder to pump frames in. Never fails, unlike the Wayland
+/// portal path; the `Result` matches the platform signature.
+pub fn capture_input(monitor: u32, encoder: &str) -> Result<CaptureInput, String> {
+    Ok(CaptureInput {
+        args: capture_input_args(monitor, encoder),
+        feeder: None,
+    })
 }
 
 // ---------------------------------------------------------------- autostart

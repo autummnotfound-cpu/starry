@@ -161,13 +161,18 @@ pub fn test_capture(
     let log_path = dir.join("test.log");
     let result = (|| -> Result<CaptureTest, String> {
         let log = File::create(&log_path).map_err(|e| format!("create test log: {e}"))?;
+        let mut input = platform::capture_input(monitor, encoder)?;
         let mut cmd = Command::new(ffmpeg);
         platform::hide_console(&mut cmd);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log));
+        cmd.stdin(if input.feeder.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-        for a in platform::capture_input_args(monitor, encoder) {
+        for a in input.args.drain(..) {
             cmd.arg(a);
         }
         cmd.arg("-an");
@@ -178,14 +183,29 @@ pub fn test_capture(
         cmd.arg(&out);
 
         let started = Instant::now();
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to launch ffmpeg: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(f) = input.feeder.as_mut() {
+                    f.stop();
+                }
+                return Err(format!("failed to launch ffmpeg: {e}"));
+            }
+        };
+        if let Some(f) = input.feeder.as_mut() {
+            if let Some(stdin) = child.stdin.take() {
+                f.attach(stdin);
+            } else {
+                f.stop();
+            }
+        }
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break Ok(st),
                 Ok(None) => {
                     if started.elapsed() >= TEST_TIMEOUT {
+                        // Kill first so the feeder's writes fail fast instead of
+                        // stalling on a full pipe nobody drains.
                         let _ = child.kill();
                         let _ = child.wait();
                         break Err(format!(
@@ -202,6 +222,12 @@ pub fn test_capture(
                 }
             }
         };
+        // The child has exited or been killed; stop the portal feeder now so
+        // its writer thread and PipeWire connection close before we inspect
+        // the output file.
+        if let Some(f) = input.feeder.as_mut() {
+            f.stop();
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let status = status?;
         if !status.success() {
@@ -295,6 +321,9 @@ pub struct Capture {
     pub freq: i64,
     stop_watcher: Arc<AtomicBool>,
     watcher: Option<JoinHandle<()>>,
+    /// Frames pumped into ffmpeg's stdin on Wayland portal capture; `None` on
+    /// Windows and Linux X11.
+    feeder: Option<Box<dyn platform::FrameFeeder>>,
     /// While true, completed segments are never pruned (long recording active).
     pub hold_segments: bool,
     pub keep_segments: usize,
@@ -330,13 +359,18 @@ impl Capture {
         let log = File::create(&log_path).map_err(|e| format!("create ffmpeg log: {e}"))?;
         let out_pattern = session_dir.join("seg_%06d.ts");
 
+        let mut input = platform::capture_input(monitor, encoder)?;
         let mut cmd = Command::new(ffmpeg);
         platform::hide_console(&mut cmd);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log));
+        cmd.stdin(if input.feeder.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-        for a in platform::capture_input_args(monitor, encoder) {
+        for a in input.args.drain(..) {
             cmd.arg(a);
         }
         cmd.arg("-an");
@@ -358,9 +392,22 @@ impl Capture {
         .args(["-segment_list_type", "csv"])
         .arg(&out_pattern);
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to launch ffmpeg ({}): {e}", ffmpeg.display()))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(f) = input.feeder.as_mut() {
+                    f.stop();
+                }
+                return Err(format!("failed to launch ffmpeg ({}): {e}", ffmpeg.display()));
+            }
+        };
+        if let Some(f) = input.feeder.as_mut() {
+            if let Some(stdin) = child.stdin.take() {
+                f.attach(stdin);
+            } else {
+                f.stop();
+            }
+        }
         let pid = child.id();
         let freq = qpc_freq();
         let epoch_qpc = Arc::new(AtomicI64::new(qpc_now()));
@@ -383,6 +430,7 @@ impl Capture {
             freq,
             stop_watcher,
             watcher: Some(watcher),
+            feeder: input.feeder,
             hold_segments: false,
             keep_segments: keep_segments.max(2),
             encoder: encoder.to_string(),
@@ -536,6 +584,9 @@ impl Drop for Capture {
         self.stop_watcher.store(true, Ordering::SeqCst);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(mut f) = self.feeder.take() {
+            f.stop();
+        }
         if let Some(h) = self.watcher.take() {
             let _ = h.join();
         }

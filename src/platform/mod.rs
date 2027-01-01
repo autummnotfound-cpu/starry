@@ -3,6 +3,7 @@
 //! The Windows and Linux backends export the same names so the rest of the
 //! app stays free of `cfg` noise.
 
+use std::process::ChildStdin;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -11,8 +12,26 @@ use std::sync::Arc;
 /// the idle repaint cadence.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
+/// Frame source pumped into FFmpeg's stdin (Wayland portal capture). Workers
+/// start on `attach` and stop on `stop`, which must run once the ffmpeg child
+/// has exited or been killed.
+pub trait FrameFeeder: Send {
+    fn attach(&mut self, stdin: ChildStdin);
+    fn stop(&mut self);
+}
+
+/// FFmpeg input arguments plus an optional feeder for frames that arrive over
+/// a portal PipeWire stream instead of a device grab. `None` on Windows and
+/// on Linux X11, where FFmpeg opens the capture device itself.
+pub struct CaptureInput {
+    pub args: Vec<String>,
+    pub feeder: Option<Box<dyn FrameFeeder>>,
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod linux_wayland;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
