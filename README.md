@@ -1,6 +1,13 @@
 # Starry
 
-1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player. Windows builds as **Star Edition**; Linux builds as **Jeremy Version**.
+1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and audio — desktop output and, optionally, your microphone — saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player. Windows builds as **Star Edition**; Linux builds as **Jeremy Version**.
+
+## What's new in v1.6.0
+
+- **Microphone capture, mixed with desktop audio**: Starry records the default microphone in parallel with desktop loopback and sums both into the same clip and long-recording audio track. On Windows the mic is the default WASAPI capture endpoint; on Linux it is the default PulseAudio/PipeWire source through `parec` (pipewire-pulse). The two streams are aligned by wall clock (QPC) before mixing, so one thread never overwrites the other, and disabling the microphone leaves desktop audio untouched.
+- **Toggle it during setup**: the wizard's **Capture & audio** step shows the live desktop-audio status with a **Microphone** switch beside it, and the **Ready** step repeats the switch and summary; the choice is applied the moment you click **Start Starry**. It can also be changed later in **Settings → Capture → Microphone**.
+- **Status everywhere**: Home's Capture status, Settings, the wizard, About and diagnostics all show the microphone state (on/ready, starting, off, or the exact error if no input device is available). Clips keep desktop audio if the microphone is unavailable.
+- **Tests**: added unit tests for QPC timeline alignment and microphone/desktop mixing and clamping.
 
 ## What's new in v1.5.0
 
@@ -99,7 +106,7 @@ Linux specifics:
 - **Wayland capture.** On a Wayland session Starry opens a ScreenCast portal session for a monitor, reads the PipeWire stream the compositor hands back, and pipes raw BGRx frames into FFmpeg at 60 fps (FFmpeg scales and letterboxes to 1920×1080). The first run shows the system picker; the restore token is stored in `$XDG_CONFIG_HOME/starry/portal_restore_token` (or `~/.config/starry/portal_restore_token`) so later captures reconnect without asking again. The wizard's capture test keeps its portal session cached for 30 seconds so the capture started right after reuses it without a second picker. Cancel the picker and the wizard reports "screen share was cancelled". The monitor picker shows a single entry (`Display 1 · System screen share`), since the compositor chooses the screen. A stream that pauses after it started, reports an error, or changes frame size ends the capture cleanly instead of repeating a stale frame.
 - **Wayland hotkeys.** Global shortcuts go through the GlobalShortcuts portal. While you record a new chord in the wizard or Settings, the portal bindings are paused so the keys reach the window, then rebound when capture ends (only if bindings changed). Live `ShortcutsChanged` updates refresh each binding's state, and a session closed by the compositor is rebuilt and rebound automatically. If the portal is unavailable, Starry falls back to X11 grabs on XWayland; cancelling the shortcut dialog keeps the portal path with the affected actions marked Failed.
 - **Multi-monitor.** On X11, with `xrandr` installed, Settings → Capture and the wizard list every monitor (`Display 1 · DP-1`, …). The selected monitor's geometry is passed directly to `x11grab` (`-video_size WxH` and `display+X,Y`) so laptop displays, ultrawides and side-by-side setups capture their own region and letterbox to 1920×1080. Without `xrandr`, Display 1 captures the full X screen. The monitor list is cached for 8 seconds.
-- **System audio only.** The default sink's monitor is recorded — natively over PipeWire (`stream.capture.sink`, 48 kHz stereo s16), falling back to `parec --device=@DEFAULT_MONITOR@` when native PipeWire capture is not available. Microphones are not recorded.
+- **System audio + microphone.** The default sink's monitor is recorded — natively over PipeWire (`stream.capture.sink`, 48 kHz stereo s16), falling back to `parec --device=@DEFAULT_MONITOR@` when native PipeWire capture is not available. When the microphone switch is on, the default capture source is recorded through `parec` (pipewire-pulse) and mixed with the monitor by wall-clock position. Native PipeWire capture only follows output sinks, so the microphone path always goes through the Pulse compatibility layer.
 - **Clip app labels** are read in-process from `_NET_ACTIVE_WINDOW` → `_NET_WM_PID` → `/proc/<pid>/comm` (with `WM_CLASS` as a fallback) every 350 ms; desktop shells, file managers, and Starry itself fall back to "Desktop".
 - **No tray icon.** Closing the window quits on Linux. The tray setting is hidden.
 - **Start with login** writes an XDG autostart entry.
@@ -114,10 +121,10 @@ Linux specifics:
 A 5-step setup wizard opens:
 
 1. **Welcome** — what Starry does.
-2. **Capture** — picks the fastest working encoder (on Windows AMD → NVIDIA → Intel → CPU; on Linux NVIDIA → Intel → CPU), lists the desktop loopback audio status, and offers **Test capture**: it records a real 1.6 s clip from the selected display with the chosen encoder, decodes a frame from the file, and prints the encode time, file size and encoder. Continue waits until the probe finishes and is blocked while a test is still running.
+2. **Capture** — picks the fastest working encoder (on Windows AMD → NVIDIA → Intel → CPU; on Linux NVIDIA → Intel → CPU), lists the desktop loopback audio status with a **Microphone** on/off switch, and offers **Test capture**: it records a real 1.6 s clip from the selected display with the chosen encoder, decodes a frame from the file, and prints the encode time, file size and encoder. Continue waits until the probe finishes and is blocked while a test is still running.
 3. **Clips** — edit each slot's clip length (5–300 s) and rebind the three clip hotkeys plus the long-recording hotkey. Click a hotkey, press the new chord (modifiers held, F1–F24, letters, digits, or navigation keys). Esc cancels; conflicts are shown per slot. Hotkeys can be left as **Not set**; any assigned chord must be valid and unique.
 4. **Folder** — pick where clips go and edit the saved-file name format. Tokens: `{game}`, `{date}`, `{time}`, `{timestamp}`, `{kind}` (with `{kind}` becoming `clip<N>` or `recording`). The folder is created if needed and checked for real write access (a probe file is written and removed) as you type; it reports how many existing clips are already there, and Continue stays blocked until the folder is writable.
-5. **Ready** — full summary, including the selected display by name, encoder, buffer length, clips folder, hotkeys, and a **Start Starry when I sign in** switch; **Start Starry** saves and starts the replay buffer.
+5. **Ready** — full summary, including the selected display by name, encoder, audio/microphone state, buffer length, clips folder, hotkeys, a **Record microphone** switch, and a **Start Starry when I sign in** switch; **Start Starry** saves, applies the microphone choice, and starts the replay buffer.
 
 Defaults: clip slots 15 s / 30 s / 60 s on `F8` / `F9` / `F10`, long recording on `Ctrl+Shift+R`.
 
@@ -129,7 +136,7 @@ Each step fades in, and the wizard reopens from Settings → App → Setup wizar
 - **Clip save** grabs the last N seconds from the rolling buffer, muxes the matching audio into an MP4, and writes a `.mp4.meta.json` sidecar next to it.
 - **Long recording** streams to disk until you toggle it off, with no time limit.
 - **Clips library**: thumbnails, filter, Play, Show in folder, Delete (asks for confirmation). Deleting removes the MP4 and its sidecar only.
-- **Capture / Buffer**: display, bitrate, buffer length (how far back clips can reach), encoder, and folder. Changing capture settings restarts the buffer on the next save.
+- **Capture / Buffer**: display, bitrate, buffer length (how far back clips can reach), microphone on/off (mixed with desktop audio), encoder, and folder. Changing capture settings restarts the buffer on the next save.
 - **App**: minimize to tray (Windows) and start with login.
 - **About**: version, platform, diagnostics for bug reports.
 
@@ -157,7 +164,7 @@ cargo build --release
 
 ## Notes
 
-- Microphones are never recorded; audio is the system output only.
+- Microphone capture is on by default (`record_mic` in `config.json`). Turn it off in the wizard or Settings → Capture to record desktop audio only.
 - Sidecars are plain JSON (`kind`, duration, start time, source app label, codec info) and are ignored by players.
 - Windows screen capture uses DXGI Desktop Duplication; if the desktop is fully static FFmpeg slows to a trickle, which is normal.
 - Linux runtime behaviour (PulseAudio monitor, x11grab/XGrabKey on X11, ScreenCast + PipeWire and GlobalShortcuts portals on Wayland) is built and packaged in CI; if `parec` is missing the audio chip reports the exact error rather than failing silently.

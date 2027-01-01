@@ -64,6 +64,8 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// Launch Starry automatically when the user signs in.
     pub start_with_login: bool,
+    /// Capture the default microphone and mix it with desktop audio.
+    pub record_mic: bool,
 }
 
 impl Default for Config {
@@ -80,6 +82,7 @@ impl Default for Config {
             filename_format: DEFAULT_FILENAME_FORMAT.into(),
             minimize_to_tray: true,
             start_with_login: false,
+            record_mic: true,
         }
     }
 }

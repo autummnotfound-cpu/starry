@@ -110,6 +110,7 @@ struct Wizard {
     clips: [ClipSlot; CLIP_COUNT],
     long_hotkey: String,
     start_with_login: bool,
+    record_mic: bool,
     error: Option<String>,
     test: CaptureTestState,
     test_rx: Option<Receiver<Result<CaptureTest, String>>>,
@@ -147,6 +148,7 @@ impl Wizard {
             clips: cfg.clips.clone(),
             long_hotkey: cfg.long_hotkey.clone(),
             start_with_login: cfg.start_with_login,
+            record_mic: cfg.record_mic,
             error: None,
             test: CaptureTestState::Idle,
             test_rx: None,
@@ -312,7 +314,7 @@ impl StarryApp {
         let saved_cfg = cfg.clone();
         let ffmpeg = find_ffmpeg(cfg.ffmpeg_path.as_deref());
         let probe = spawn_probe(ffmpeg.clone());
-        let audio = AudioService::start_with_ring(cfg.ring_seconds());
+        let audio = AudioService::start_with_ring(cfg.ring_seconds(), cfg.record_mic);
         let (hk_tx, hotkey_rx) = mpsc::channel();
         let hotkey_status = Arc::new(Mutex::new(HotkeyStatus::default()));
         let hotkey_handle = spawn_hotkey_thread(
@@ -1078,10 +1080,11 @@ impl StarryApp {
             return;
         }
         let frames = audio_frames_for(duration);
+        let mix = self.audio.mix();
         let staged = match stage_segments(
             &clips_dir,
             &segs,
-            Some((&self.audio.ring, start_qpc, frames)),
+            Some((&mix, start_qpc, frames)),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -1186,7 +1189,7 @@ impl StarryApp {
         };
         let start_qpc = cap.video_time_to_qpc(start_time);
         cap.hold_segments = true;
-        let dumper = AudioDumper::start(self.audio.ring.clone(), stage_dir.join("audio.pcm"), start_qpc);
+        let dumper = AudioDumper::start(self.audio.mix(), stage_dir.join("audio.pcm"), start_qpc);
         let game = foreground_game_label();
         self.recording = Some(Recording {
             start_time,
@@ -1367,9 +1370,10 @@ impl StarryApp {
                 .send(HotkeyCmd::Bind(self.cfg.hotkey_pairs()));
         }
         if old.ring_seconds() != self.cfg.ring_seconds() {
-            if let Ok(mut ring) = self.audio.ring.lock() {
-                ring.resize(self.cfg.ring_seconds());
-            }
+            self.audio.resize_rings(self.cfg.ring_seconds());
+        }
+        if old.record_mic != self.cfg.record_mic {
+            self.audio.set_mic_enabled(self.cfg.record_mic);
         }
         if ff_changed {
             self.ffmpeg = find_ffmpeg(self.cfg.ffmpeg_path.as_deref());
@@ -1424,6 +1428,7 @@ impl StarryApp {
         draft.filename_format = w.filename_format.trim().to_string();
         draft.setup_complete = true;
         draft.start_with_login = w.start_with_login;
+        draft.record_mic = w.record_mic;
         for slot in draft.clips.iter_mut() {
             slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
         }
@@ -1457,8 +1462,10 @@ impl StarryApp {
         }
         self.hotkey_handle
             .send(HotkeyCmd::Bind(self.cfg.hotkey_pairs()));
-        if let Ok(mut ring) = self.audio.ring.lock() {
-            ring.resize(self.cfg.ring_seconds());
+        self.audio.resize_rings(self.cfg.ring_seconds());
+        if old.record_mic != self.cfg.record_mic {
+            // Toggling the microphone in the wizard takes effect immediately.
+            self.audio.set_mic_enabled(self.cfg.record_mic);
         }
         self.chord_capture = None;
         self.notice(NoticeKind::Good, "Setup complete — Starry is capturing.");
@@ -2146,6 +2153,7 @@ impl StarryApp {
             },
         };
         let audio_line = audio_text(&self.audio.status()).0;
+        let mic_line = mic_text(&self.audio.mic_status(), cfg.record_mic).0;
         let hk = self.hotkey_status.lock().map(|s| s.clone()).unwrap_or_default();
         ui.columns(2, |cols| {
             card(&mut cols[0], |ui| {
@@ -2157,6 +2165,7 @@ impl StarryApp {
                 kv(ui, "Bitrate", &format!("{} Mbps CBR", cfg.bitrate_mbps));
                 kv(ui, "Replay buffer", &format!("{} s on disk", cfg.keep_segments));
                 kv(ui, "Desktop audio", &audio_line);
+                kv(ui, "Microphone", &mic_line);
                 let usage = format!(
                     "{:.1}% CPU · {:.0} MB RAM",
                     m.cpu_pct,
@@ -2188,9 +2197,11 @@ impl StarryApp {
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is minimized. Audio records speaker loopback — no microphone.",
-                        )
+                        RichText::new(if cfg.record_mic {
+                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is minimized. Audio mixes desktop loopback and the microphone."
+                        } else {
+                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is minimized. Audio records desktop loopback — microphone is off."
+                        })
                         .size(11.5)
                         .color(MUTED),
                     )
@@ -2371,6 +2382,7 @@ impl StarryApp {
         ui.add_space(12.0);
 
         let mon_count = monitor_count();
+        let mic_st = mic_text(&self.audio.mic_status(), self.cfg.record_mic);
         card(ui, |ui| {
             section_title(ui, "Capture");
             ui.spacing_mut().slider_width = 140.0;
@@ -2414,6 +2426,21 @@ impl StarryApp {
                         .color(MUTED),
                 );
             });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Microphone").size(13.0).color(MUTED));
+                toggle(ui, &mut self.cfg.record_mic);
+                ui.label(
+                    RichText::new(mic_st.0.clone())
+                        .size(12.0)
+                        .color(mic_st.1),
+                );
+            });
+            ui.label(
+                RichText::new("Mix the default microphone with desktop audio in clips and long recordings.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
         });
         ui.add_space(10.0);
 
@@ -2595,6 +2622,7 @@ impl StarryApp {
 
         // About & setup
         let audio_line = audio_text(&self.audio.status());
+        let mic_a = mic_text(&self.audio.mic_status(), self.cfg.record_mic);
         let encoder_line = self
             .encoder_used
             .clone()
@@ -2608,9 +2636,10 @@ impl StarryApp {
         let config_dir = crate::config::appdata_dir();
         let edition = platform::EDITION_NAME;
         let diag = format!(
-            "Starry {version} · {edition}\nPlatform: {}\nEncoder: {encoder_line}\nFFmpeg: {ffmpeg_line}\nAudio: {}\nConfig: {}\nClips folder: {}",
+            "Starry {version} · {edition}\nPlatform: {}\nEncoder: {encoder_line}\nFFmpeg: {ffmpeg_line}\nAudio: {}\nMicrophone: {}\nConfig: {}\nClips folder: {}",
             platform::PLATFORM_NAME,
             audio_line.0,
+            mic_a.0,
             config_dir.display(),
             self.cfg.clips_dir,
         );
@@ -2639,10 +2668,23 @@ impl StarryApp {
                     .truncate(),
                 );
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Microphone").size(12.5).color(MUTED));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&mic_a.0).size(12.5).color(mic_a.1),
+                    )
+                    .truncate(),
+                );
+            });
             ui.label(
-                RichText::new("System audio only — microphones are not recorded.")
-                    .size(12.0)
-                    .color(MUTED),
+                RichText::new(if self.cfg.record_mic {
+                    "Desktop audio and microphone are mixed into every clip and recording."
+                } else {
+                    "Desktop audio only — microphone capture is off."
+                })
+                .size(12.0)
+                .color(MUTED),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -2720,6 +2762,7 @@ impl StarryApp {
         let probe_state = self.probe.lock().unwrap().clone();
         let ff_found = self.ffmpeg.as_ref().map(|p| p.display().to_string());
         let audio_st = audio_text(&self.audio.status());
+        let mic_status = self.audio.mic_status();
         let rerun = self.cfg.setup_complete;
         let keep_segments = self.cfg.keep_segments;
         let hk_status = self.hotkey_status.lock().map(|s| s.clone()).unwrap_or_default();
@@ -2854,6 +2897,7 @@ impl StarryApp {
                                                                 &probe_state,
                                                                 &ff_found,
                                                                 &audio_st,
+                                                                &mic_status,
                                                                 &mut start_test,
                                                             ),
                                                             2 => wizard_clips(
@@ -2876,6 +2920,7 @@ impl StarryApp {
                                                                 &mut w,
                                                                 &probe_state,
                                                                 &audio_st,
+                                                                &mic_status,
                                                                 keep_segments,
                                                             ),
                                                         }
@@ -4826,6 +4871,7 @@ fn wizard_capture(
     probe_state: &ProbeState,
     ff_found: &Option<String>,
     audio_st: &(String, Color32),
+    mic_status: &AudioStatus,
     start_test: &mut bool,
 ) {
     ui.label(label_semibold(22.0, TEXT, "Capture & audio"));
@@ -4881,6 +4927,24 @@ fn wizard_capture(
             status_row(ui, "Encoder", &enc_text, enc_col);
             status_row(ui, "FFmpeg", &ff_line, ff_col);
             status_row(ui, "Desktop audio", &audio_st.0, audio_st.1);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
+                let tone = if w.record_mic { GREEN } else { MUTED };
+                ui.painter().circle_filled(r.center(), 5.0, tint(tone, 52));
+                ui.painter().circle_filled(r.center(), 3.0, tone);
+                let (lr, _) = ui.allocate_exact_size(Vec2::new(96.0, 18.0), egui::Sense::hover());
+                ui.painter().text(
+                    lr.left_center(),
+                    Align2::LEFT_CENTER,
+                    "Microphone",
+                    FontId::new(12.3, semibold_family()),
+                    TEXT,
+                );
+                toggle(ui, &mut w.record_mic);
+                let st = mic_text(mic_status, w.record_mic);
+                ui.add(egui::Label::new(RichText::new(st.0).size(12.3).color(st.1)).wrap());
+            });
         });
 
     // Live capture test: a real 1.6 s encode through this display and encoder,
@@ -5053,9 +5117,13 @@ fn wizard_capture(
     ui.add_space(8.0);
     ui.add(
         egui::Label::new(
-            RichText::new("Audio records system loopback only — microphones are not recorded.")
-                .size(12.0)
-                .color(MUTED),
+            RichText::new(if w.record_mic {
+                "Desktop audio and the microphone are mixed into every clip and recording."
+            } else {
+                "Desktop audio only — microphone is off."
+            })
+            .size(12.0)
+            .color(MUTED),
         )
         .wrap(),
     );
@@ -5584,8 +5652,10 @@ fn wizard_ready(
     w: &mut Wizard,
     probe_state: &ProbeState,
     audio_st: &(String, Color32),
+    mic_status: &AudioStatus,
     keep_segments: usize,
 ) {
+    let mic_st = mic_text(mic_status, w.record_mic);
     let max_clip = w
         .clips
         .iter()
@@ -5646,7 +5716,12 @@ fn wizard_ready(
     ui.add_space(gap);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        summary_tile(ui, cell_w, "DESKTOP AUDIO", &audio_st.0, AMBER, false);
+        let audio_summary = if w.record_mic {
+            format!("{}\nMicrophone: {}", audio_st.0, mic_st.0)
+        } else {
+            format!("{}\nMicrophone: off", audio_st.0)
+        };
+        summary_tile(ui, cell_w, "AUDIO", &audio_summary, AMBER, true);
         summary_tile(
             ui,
             cell_w,
@@ -5673,6 +5748,31 @@ fn wizard_ready(
     ui.add_space(gap);
     summary_tile(ui, inner_w, "HOTKEYS", &hk_line, VIOLET, true);
     ui.add_space(gap);
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_min_width((inner_w - 30.0).max(100.0));
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(label_semibold(12.5, TEXT, "Record microphone"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Mix the default microphone with desktop audio in clips and recordings.")
+                                .size(11.5)
+                                .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    toggle(ui, &mut w.record_mic);
+                });
+            });
+        });
+    ui.add_space(8.0);
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
@@ -5713,9 +5813,13 @@ fn wizard_ready(
                 ui.painter().circle_filled(r.center(), 4.0, AMBER);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("System audio only — microphones are not recorded.")
-                            .size(12.0)
-                            .color(TEXT),
+                        RichText::new(if w.record_mic {
+                            "Desktop audio and the microphone are mixed into every clip and recording."
+                        } else {
+                            "Desktop audio only — microphone is off."
+                        })
+                        .size(12.0)
+                        .color(TEXT),
                     )
                     .wrap(),
                 );
@@ -5847,6 +5951,22 @@ fn audio_text(s: &AudioStatus) -> (String, Color32) {
         AudioStatus::Running(d) => (format!("Desktop audio ready · {d}"), GREEN),
         AudioStatus::Error(e) => (
             format!("Unavailable — clips save without audio ({e})"),
+            AMBER,
+        ),
+        AudioStatus::Disabled => ("Off".to_string(), DIM),
+    }
+}
+
+fn mic_text(s: &AudioStatus, enabled: bool) -> (String, Color32) {
+    if !enabled {
+        return ("Off — desktop audio only".to_string(), DIM);
+    }
+    match s {
+        AudioStatus::Disabled => ("On".to_string(), GREEN),
+        AudioStatus::Starting => ("Starting microphone…".to_string(), AMBER),
+        AudioStatus::Running(d) => (format!("Microphone ready · {d}"), GREEN),
+        AudioStatus::Error(e) => (
+            format!("Unavailable — clips keep desktop audio only ({e})"),
             AMBER,
         ),
     }

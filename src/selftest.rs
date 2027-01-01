@@ -447,10 +447,11 @@ pub fn run() -> i32 {
                     / cap.freq as f64
             );
             let frames = audio_frames_for(CLIP_SECS);
+            let mix = audio.mix();
             match stage_segments(
                 &clips_dir,
                 &segs,
-                Some((&audio.ring, start_qpc, frames)),
+                Some((&mix, start_qpc, frames)),
             ) {
                 Ok(staged) => {
                     line!(
@@ -511,7 +512,7 @@ pub fn run() -> i32 {
         Ok(stage_dir) => {
             cap.hold_segments = true;
             let dumper = AudioDumper::start(
-                audio.ring.clone(),
+                audio.mix(),
                 stage_dir.join("audio.pcm"),
                 rec_start_qpc,
             );

@@ -2,11 +2,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::audio::AudioRing;
+use crate::audio::AudioMix;
 
 pub enum DumpCmd {
     Stop { end_qpc: i64 },
@@ -22,9 +21,9 @@ pub struct AudioDumper {
 }
 
 impl AudioDumper {
-    pub fn start(ring: Arc<Mutex<AudioRing>>, path: PathBuf, start_qpc: i64) -> Self {
+    pub fn start(mix: AudioMix, path: PathBuf, start_qpc: i64) -> Self {
         let (tx, rx) = mpsc::channel::<DumpCmd>();
-        let handle = thread::spawn(move || dumper_thread(ring, path, start_qpc, rx));
+        let handle = thread::spawn(move || dumper_thread(mix, path, start_qpc, rx));
         Self {
             tx,
             handle: Some(handle),
@@ -48,7 +47,7 @@ impl Drop for AudioDumper {
 }
 
 fn dumper_thread(
-    ring: Arc<Mutex<AudioRing>>,
+    mix: AudioMix,
     path: PathBuf,
     start_qpc: i64,
     rx: mpsc::Receiver<DumpCmd>,
@@ -76,18 +75,18 @@ fn dumper_thread(
 
     loop {
         if start_frame.is_none() {
-            let resolved = ring.lock().unwrap().qpc_to_frame(start_qpc);
+            let resolved = mix.qpc_to_frame(start_qpc);
             if let Some(sf) = resolved {
                 start_frame = Some(sf);
                 next = sf;
             }
         }
         if let (Some(sf), Some(sq), None) = (start_frame, stop_qpc, stop_end) {
-            let ef = ring.lock().unwrap().qpc_to_frame(sq).unwrap_or(sf);
+            let ef = mix.qpc_to_frame(sq).unwrap_or(sf);
             stop_end = Some(ef.max(sf));
         }
 
-        let written = ring.lock().unwrap().written_frame();
+        let written = mix.written_frame();
         let deadline_hit = stop_deadline.map(|d| Instant::now() >= d).unwrap_or(false);
         let mut finishing = false;
         let limit: i64 = match start_frame {
@@ -112,7 +111,7 @@ fn dumper_thread(
 
         while next < limit {
             let n = ((limit - next) as usize).min(16384);
-            let samples = ring.lock().unwrap().read_frames(next, n);
+            let samples = mix.read_frames(next, n);
             // Windows is little-endian; bulk write the interleaved i16 frames.
             let bytes = unsafe {
                 std::slice::from_raw_parts(

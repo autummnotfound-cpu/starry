@@ -16,8 +16,8 @@ use std::ptr::null_mut;
 use windows::core::GUID;
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{
@@ -45,6 +45,8 @@ pub enum AudioStatus {
     Starting,
     Running(String),
     Error(String),
+    /// Microphone capture is switched off in settings; desktop audio only.
+    Disabled,
 }
 
 fn round_div(num: i128, den: i128) -> i64 {
@@ -143,6 +145,21 @@ impl AudioRing {
             (qpc - self.anchor_qpc) as i128 * SAMPLE_RATE as i128,
             self.freq as i128,
         ))
+    }
+
+    /// Inverse of `qpc_to_frame`: the wall-clock QPC of a frame index on this
+    /// ring's timeline. Used to line the microphone ring up with system audio.
+    pub fn frame_to_qpc(&self, frame: i64) -> Option<i64> {
+        if !self.has_anchor {
+            return None;
+        }
+        Some(
+            self.anchor_qpc
+                + round_div(
+                    frame as i128 * self.freq as i128,
+                    SAMPLE_RATE as i128,
+                ),
+        )
     }
 
     pub fn written_frame(&self) -> i64 {
@@ -303,21 +320,69 @@ pub fn write_samples_le(path: &Path, samples: &[i16]) -> std::io::Result<()> {
     w.flush()
 }
 
+/// Sums one captured audio buffer into another, clamping on overflow. System
+/// loopback and microphone share one output timeline; each stays at full level
+/// and the mix only saturates when both are loud at once.
+fn mix_into(out: &mut [i16], add: &[i16]) {
+    for (o, &a) in out.iter_mut().zip(add.iter()) {
+        *o = (*o as i32 + a as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+}
+
+/// Read-side view over the capture rings: desktop loopback plus, when the
+/// microphone is enabled, the mic ring aligned frame-for-frame by wall clock
+/// (QPC) and summed sample-for-sample. Both ring writers stay independent;
+/// mixing happens only on read so one source never overwrites the other.
+#[derive(Clone)]
+pub struct AudioMix {
+    pub system: Arc<Mutex<AudioRing>>,
+    pub mic: Option<Arc<Mutex<AudioRing>>>,
+}
+
+impl AudioMix {
+    pub fn qpc_to_frame(&self, qpc: i64) -> Option<i64> {
+        self.system.lock().unwrap().qpc_to_frame(qpc)
+    }
+
+    pub fn written_frame(&self) -> i64 {
+        self.system.lock().unwrap().written_frame()
+    }
+
+    pub fn has_timeline(&self) -> bool {
+        self.system.lock().unwrap().has_timeline()
+    }
+
+    /// Read `count` stereo frames from `start` (system timeline frame index),
+    /// summing in the microphone at the matching wall-clock position.
+    pub fn read_frames(&self, start: i64, count: usize) -> Vec<i16> {
+        let (mut out, qpc) = {
+            let sys = self.system.lock().unwrap();
+            (sys.read_frames(start, count), sys.frame_to_qpc(start))
+        };
+        if let (Some(mic), Some(qpc)) = (&self.mic, qpc) {
+            let m = mic.lock().unwrap();
+            if let Some(mic_start) = m.qpc_to_frame(qpc) {
+                let extra = m.read_frames(mic_start, count);
+                mix_into(&mut out, &extra);
+            }
+        }
+        out
+    }
+}
+
 /// Cut `frames` stereo frames for the video span starting at QPC `start_qpc`.
+/// The written track is the mixed desktop + microphone signal.
 pub fn write_clip_audio(
-    ring: &Arc<Mutex<AudioRing>>,
+    mix: &AudioMix,
     start_qpc: i64,
     frames: usize,
     path: &Path,
 ) -> bool {
-    let (samples, ok) = {
-        let r = ring.lock().unwrap();
-        match r.qpc_to_frame(start_qpc) {
-            // A live timeline with gaps reads back as silence, so the clip keeps
-            // a silent AAC track instead of losing audio because the PC was quiet.
-            Some(start) => (r.read_frames(start, frames), r.has_timeline()),
-            None => (Vec::new(), false),
-        }
+    let (samples, ok) = match mix.qpc_to_frame(start_qpc) {
+        // A live timeline with gaps reads back as silence, so the clip keeps
+        // a silent AAC track instead of losing audio because the PC was quiet.
+        Some(start) => (mix.read_frames(start, frames), mix.has_timeline()),
+        None => (Vec::new(), false),
     };
     if !ok || samples.is_empty() {
         return false;
@@ -327,21 +392,36 @@ pub fn write_clip_audio(
 
 pub struct AudioService {
     pub ring: Arc<Mutex<AudioRing>>,
+    pub mic_ring: Arc<Mutex<AudioRing>>,
     pub status: Arc<Mutex<AudioStatus>>,
+    pub mic_status: Arc<Mutex<AudioStatus>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    mic_stop: Option<Arc<AtomicBool>>,
+    mic_join: Option<JoinHandle<()>>,
+    freq: i64,
+    mic_enabled: bool,
 }
 
 impl AudioService {
+    /// Desktop loopback only (selftest and callers that do not configure a mic).
     pub fn start() -> Self {
-        Self::start_with_ring(RING_SECONDS)
+        Self::start_with_ring(RING_SECONDS, false)
     }
 
     /// Start loopback capture with a ring sized for `ring_secs` seconds of audio.
-    pub fn start_with_ring(ring_secs: u64) -> Self {
+    /// When `record_mic` is true the default capture endpoint is recorded in
+    /// parallel into a second ring and mixed in on read.
+    pub fn start_with_ring(ring_secs: u64, record_mic: bool) -> Self {
         let freq = qpc_freq();
         let ring = Arc::new(Mutex::new(AudioRing::with_seconds(freq, ring_secs)));
+        let mic_ring = Arc::new(Mutex::new(AudioRing::with_seconds(freq, ring_secs)));
         let status = Arc::new(Mutex::new(AudioStatus::Starting));
+        let mic_status = Arc::new(Mutex::new(if record_mic {
+            AudioStatus::Starting
+        } else {
+            AudioStatus::Disabled
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let join = {
             let ring = ring.clone();
@@ -356,16 +436,107 @@ impl AudioService {
                 }
             })
         };
-        Self {
+        let mut svc = Self {
             ring,
+            mic_ring,
             status,
+            mic_status,
             stop,
             join: Some(join),
+            mic_stop: None,
+            mic_join: None,
+            freq,
+            mic_enabled: false,
+        };
+        if record_mic {
+            svc.start_mic();
         }
+        svc
     }
 
     pub fn status(&self) -> AudioStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    pub fn mic_status(&self) -> AudioStatus {
+        self.mic_status.lock().unwrap().clone()
+    }
+
+    /// Snapshot of the rings for clip staging / long-recording dumping.
+    pub fn mix(&self) -> AudioMix {
+        AudioMix {
+            system: self.ring.clone(),
+            mic: if self.mic_enabled {
+                Some(self.mic_ring.clone())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn start_mic(&mut self) {
+        if self.mic_enabled {
+            return;
+        }
+        *self.mic_status.lock().unwrap() = AudioStatus::Starting;
+        let stop = Arc::new(AtomicBool::new(false));
+        let ring = self.mic_ring.clone();
+        let status = self.mic_status.clone();
+        let freq = self.freq;
+        let stop_thread = stop.clone();
+        let join = thread::spawn(move || {
+            match unsafe { run_mic(ring, status.clone(), stop_thread, freq) } {
+                Ok(()) => {}
+                Err(e) => {
+                    *status.lock().unwrap() = AudioStatus::Error(e);
+                }
+            }
+        });
+        self.mic_stop = Some(stop);
+        self.mic_join = Some(join);
+        self.mic_enabled = true;
+    }
+
+    fn stop_mic(&mut self) {
+        if let Some(s) = self.mic_stop.take() {
+            s.store(true, Ordering::SeqCst);
+        }
+        if let Some(j) = self.mic_join.take() {
+            let _ = j.join();
+        }
+        self.mic_enabled = false;
+        // Drop captured mic history so a later re-enable cannot mix stale frames.
+        let secs = self
+            .ring
+            .lock()
+            .map(|r| r.capacity_seconds().round() as u64)
+            .unwrap_or(RING_SECONDS);
+        if let Ok(mut m) = self.mic_ring.lock() {
+            *m = AudioRing::with_seconds(self.freq, secs);
+        }
+        *self.mic_status.lock().unwrap() = AudioStatus::Disabled;
+    }
+
+    /// Turn microphone capture on or off at runtime (settings / wizard save).
+    pub fn set_mic_enabled(&mut self, on: bool) {
+        if on == self.mic_enabled {
+            return;
+        }
+        if on {
+            self.start_mic();
+        } else {
+            self.stop_mic();
+        }
+    }
+
+    /// Resize both rings after the longest clip slot changed.
+    pub fn resize_rings(&self, secs: u64) {
+        if let Ok(mut r) = self.ring.lock() {
+            r.resize(secs);
+        }
+        if let Ok(mut m) = self.mic_ring.lock() {
+            m.resize(secs);
+        }
     }
 
     pub fn stop(&mut self) {
@@ -373,6 +544,7 @@ impl AudioService {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        self.stop_mic();
     }
 }
 
@@ -638,6 +810,126 @@ unsafe fn run_loopback(
     Ok(())
 }
 
+/// Default capture endpoint (microphone) through WASAPI shared mode. Same
+/// packet→convert→resample pipeline as loopback, written to the mic ring with
+/// the device's own QPC stamps so the mix can align it to desktop audio.
+#[cfg(windows)]
+unsafe fn run_mic(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    _freq: i64,
+) -> Result<(), String> {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|e| format!("audio device enumerator unavailable: {e}"))?;
+    let device = enumerator
+        .GetDefaultAudioEndpoint(eCapture, eConsole)
+        .map_err(|e| format!("no default microphone: {e}"))?;
+    let client: IAudioClient = device
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| format!("activate microphone client: {e}"))?;
+
+    let fmt_ptr = client
+        .GetMixFormat()
+        .map_err(|e| format!("get microphone mix format: {e}"))?;
+    if fmt_ptr.is_null() {
+        return Err("microphone mix format was null".into());
+    }
+    let wfx = std::ptr::read(fmt_ptr as *const windows::Win32::Media::Audio::WAVEFORMATEX);
+    let bits = wfx.wBitsPerSample;
+    let channels = wfx.nChannels as usize;
+    let rate = wfx.nSamplesPerSec;
+    let mut is_float = wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+    if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+        let sub = std::ptr::read_unaligned((fmt_ptr as *const u8).add(24) as *const GUID);
+        is_float = sub == IEEE_FLOAT_GUID;
+    }
+
+    let init = client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        0,
+        2_000_000,
+        0,
+        fmt_ptr,
+        None,
+    );
+    CoTaskMemFree(Some(fmt_ptr as *const c_void));
+    init.map_err(|e| format!("init microphone client: {e}"))?;
+
+    let capture: IAudioCaptureClient = client
+        .GetService()
+        .map_err(|e| format!("microphone capture service: {e}"))?;
+    client
+        .Start()
+        .map_err(|e| format!("start microphone capture: {e}"))?;
+    ring.lock().unwrap().seed_anchor(qpc_now());
+
+    {
+        let mut st = status.lock().unwrap();
+        *st = AudioStatus::Running(format!(
+            "{} Hz · {} ch · {} (microphone)",
+            rate,
+            channels,
+            if is_float {
+                "f32".to_string()
+            } else {
+                format!("{bits}-bit PCM")
+            }
+        ));
+    }
+
+    let mut resampler = Resampler::new(rate);
+    while !stop.load(Ordering::Relaxed) {
+        let mut drained = 0u32;
+        loop {
+            let packet_frames = match capture.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if packet_frames == 0 {
+                break;
+            }
+            let mut data: *mut u8 = null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let mut devpos = 0u64;
+            let mut qpcpos = 0u64;
+            if capture
+                .GetBuffer(&mut data, &mut frames, &mut flags, Some(&mut devpos), Some(&mut qpcpos))
+                .is_err()
+            {
+                break;
+            }
+            if frames > 0 {
+                let silent = (flags & 2) != 0; // AUDCLNT_BUFFERFLAGS_SILENT
+                let scratch = convert_packet(
+                    data as *const u8,
+                    frames as usize,
+                    channels,
+                    bits,
+                    is_float,
+                    silent,
+                );
+                let resampled = resampler.process(&scratch);
+                let qpc = if qpcpos == 0 { qpc_now() } else { qpcpos as i64 };
+                ring.lock().unwrap().write_packet(qpc, &resampled);
+                drained += 1;
+            }
+            let _ = capture.ReleaseBuffer(frames);
+            if drained >= 64 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(if drained > 0 { 2 } else { 8 }));
+    }
+
+    let _ = client.Stop();
+    Ok(())
+}
+
 // ---------------------------------------------------------------- Linux (PipeWire native monitor, parec fallback)
 
 /// Linux entry: capture the default sink's monitor natively over PipeWire
@@ -741,18 +1033,55 @@ fn run_loopback_parec(
     stop: Arc<AtomicBool>,
     _freq: i64,
 ) -> Result<(), String> {
+    run_parec(Some("@DEFAULT_MONITOR@"), "PulseAudio monitor", ring, status, stop)
+}
+
+/// Default capture source (microphone) over `parec`; on PipeWire systems this
+/// goes through pipewire-pulse. Native `lamco-pipewire` capture only follows
+/// output sinks, so the mic path is the PulseAudio compatibility layer.
+#[cfg(target_os = "linux")]
+unsafe fn run_mic(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    _freq: i64,
+) -> Result<(), String> {
+    let res = run_parec(None, "microphone", ring, status.clone(), stop);
+    if let Err(e) = &res {
+        *status.lock().unwrap() = AudioStatus::Error(e.clone());
+    }
+    res
+}
+
+/// Shared `parec` capture loop: `device = Some("@DEFAULT_MONITOR@")` records
+/// desktop audio; `None` records the default source (microphone).
+#[cfg(target_os = "linux")]
+fn run_parec(
+    device: Option<&str>,
+    label: &str,
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
+    let mut args: Vec<String> = Vec::new();
+    if let Some(d) = device {
+        args.push(format!("--device={d}"));
+    }
+    for a in [
+        "--format=s16le",
+        "--rate=48000",
+        "--channels=2",
+        "--raw",
+        "--latency-msec=40",
+    ] {
+        args.push(a.to_string());
+    }
+
     let mut child = Command::new("parec")
-        .args([
-            "--device=@DEFAULT_MONITOR@",
-            "--format=s16le",
-            "--rate=48000",
-            "--channels=2",
-            "--raw",
-            "--latency-msec=40",
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -774,7 +1103,7 @@ fn run_loopback_parec(
     {
         let mut st = status.lock().unwrap();
         *st = AudioStatus::Running(format!(
-            "{} Hz · {} ch · s16le (PulseAudio monitor)",
+            "{} Hz · {} ch · s16le ({label})",
             SAMPLE_RATE, CHANNELS
         ));
     }
@@ -788,9 +1117,9 @@ fn run_loopback_parec(
         }
         let n = match stdout.read(&mut raw) {
             Ok(0) => {
-                break Err(
-                    "parec ended — no PulseAudio/PipeWire monitor source available".into()
-                );
+                break Err(format!(
+                    "parec ended — no PulseAudio/PipeWire {label} source available"
+                ));
             }
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -818,4 +1147,84 @@ fn run_loopback_parec(
     let _ = child.kill();
     let _ = child.wait();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FREQ: i64 = 10_000_000;
+
+    fn dc(frames: usize, value: f32) -> Vec<f32> {
+        vec![value; frames * CHANNELS]
+    }
+
+    fn shared_ring(anchor_qpc: i64) -> Arc<Mutex<AudioRing>> {
+        let mut ring = AudioRing::with_seconds(FREQ, MIN_RING_SECONDS);
+        ring.seed_anchor(anchor_qpc);
+        Arc::new(Mutex::new(ring))
+    }
+
+    #[test]
+    fn frame_to_qpc_inverts_qpc_to_frame() {
+        let mut ring = AudioRing::with_seconds(FREQ, MIN_RING_SECONDS);
+        assert!(ring.frame_to_qpc(0).is_none());
+        assert!(ring.qpc_to_frame(123).is_none());
+
+        ring.seed_anchor(123_456_789);
+        for frame in (0i64..48_000).step_by(97) {
+            let qpc = ring.frame_to_qpc(frame).expect("anchored");
+            let back = ring.qpc_to_frame(qpc).expect("anchored");
+            assert_eq!(back, frame, "frame {frame} round-tripped to {back}");
+        }
+        // 10 s at 48 kHz is exactly 10^8 QPC ticks on a 10 MHz counter.
+        assert_eq!(ring.frame_to_qpc(480_000), Some(123_456_789 + 100_000_000));
+    }
+
+    #[test]
+    fn audio_mix_aligns_mic_by_qpc() {
+        let sys_anchor = 1_000_000i64;
+        let sync = shared_ring(sys_anchor);
+        sync.lock()
+            .unwrap()
+            .write_packet(sys_anchor, &dc(480, 0.25));
+        // The mic starts 480 frames (10 ms) after desktop audio.
+        let mic_anchor = sys_anchor + 100_000;
+        let mic = shared_ring(mic_anchor);
+        mic.lock().unwrap().write_packet(mic_anchor, &dc(480, 0.5));
+
+        let mix = AudioMix {
+            system: sync,
+            mic: Some(mic),
+        };
+        let out = mix.read_frames(0, 960);
+        let sys_val = f32_to_i16(0.25);
+        let mic_val = f32_to_i16(0.5);
+        assert!(out[..480 * CHANNELS].iter().all(|&s| s == sys_val));
+        assert!(out[480 * CHANNELS..].iter().all(|&s| s == mic_val));
+    }
+
+    #[test]
+    fn audio_mix_sums_overlapping_sources_and_clamps() {
+        let anchor = 4_000_000i64;
+        let sync = shared_ring(anchor);
+        sync.lock().unwrap().write_packet(anchor, &dc(240, 0.75));
+        let mic = shared_ring(anchor);
+        mic.lock().unwrap().write_packet(anchor, &dc(240, 0.75));
+
+        let mix = AudioMix {
+            system: sync.clone(),
+            mic: Some(mic),
+        };
+        let out = mix.read_frames(0, 240);
+        assert!(out.iter().all(|&s| s == i16::MAX));
+
+        // Without the microphone the mix is exactly the desktop ring.
+        let solo = AudioMix {
+            system: sync,
+            mic: None,
+        };
+        let desktop = solo.read_frames(0, 240);
+        assert!(desktop.iter().all(|&s| s == f32_to_i16(0.75)));
+    }
 }

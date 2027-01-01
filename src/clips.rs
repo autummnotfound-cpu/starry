@@ -4,10 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::audio::{write_clip_audio, AudioRing};
+use crate::audio::{write_clip_audio, AudioMix};
 use crate::capture::{Segment, OUTPUT_FPS, OUTPUT_H, OUTPUT_W};
 use crate::platform;
 
@@ -374,7 +373,7 @@ pub fn stage_into(staging_dir: &Path, segs: &[Segment]) -> Result<PathBuf, Strin
 pub fn stage_segments(
     clips_dir: &Path,
     segs: &[Segment],
-    audio: Option<(&Arc<Mutex<AudioRing>>, i64, usize)>,
+    audio: Option<(&AudioMix, i64, usize)>,
 ) -> Result<Staged, String> {
     if segs.is_empty() {
         return Err("no segments to save".into());
@@ -383,9 +382,9 @@ pub fn stage_segments(
     let result = (|| -> Result<Staged, String> {
         let list_path = stage_into(&staging_dir, segs)?;
         let mut audio_path = None;
-        if let Some((ring, start_qpc, frames)) = audio {
+        if let Some((mix, start_qpc, frames)) = audio {
             let p = staging_dir.join("audio.pcm");
-            if write_clip_audio(ring, start_qpc, frames, &p) {
+            if write_clip_audio(mix, start_qpc, frames, &p) {
                 audio_path = Some(p);
             }
         }
