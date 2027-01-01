@@ -161,7 +161,7 @@ pub fn test_capture(
     let log_path = dir.join("test.log");
     let result = (|| -> Result<CaptureTest, String> {
         let log = File::create(&log_path).map_err(|e| format!("create test log: {e}"))?;
-        let mut input = platform::capture_input(monitor, encoder)?;
+        let mut input = platform::capture_input_test(monitor, encoder)?;
         let mut cmd = Command::new(ffmpeg);
         platform::hide_console(&mut cmd);
         cmd.stdin(if input.feeder.is_some() {
@@ -192,12 +192,8 @@ pub fn test_capture(
                 return Err(format!("failed to launch ffmpeg: {e}"));
             }
         };
-        if let Some(f) = input.feeder.as_mut() {
-            if let Some(stdin) = child.stdin.take() {
-                f.attach(stdin);
-            } else {
-                f.stop();
-            }
+        if let Err(e) = attach_feeder(&mut input.feeder, &mut child) {
+            return Err(e);
         }
         let status = loop {
             match child.try_wait() {
@@ -310,6 +306,30 @@ fn segment_idx(name: &str) -> Option<u64> {
     name.strip_prefix("seg_")?.strip_suffix(".ts")?.parse().ok()
 }
 
+/// Hand FFmpeg's stdin to the frame feeder, if this input has one. On any
+/// failure the child is killed and reaped and the feeder is stopped, so the
+/// caller can return the error without leaving a portal session or a stalled
+/// ffmpeg behind.
+fn attach_feeder(
+    feeder: &mut Option<Box<dyn platform::FrameFeeder>>,
+    child: &mut Child,
+) -> Result<(), String> {
+    let Some(f) = feeder.as_mut() else {
+        return Ok(());
+    };
+    let res = match child.stdin.take() {
+        Some(stdin) => f.attach(stdin),
+        None => Err("ffmpeg stdin was not piped".to_string()),
+    };
+    if let Err(e) = res {
+        let _ = child.kill();
+        let _ = child.wait();
+        f.stop();
+        return Err(format!("frame feeder failed to start: {e}"));
+    }
+    Ok(())
+}
+
 pub struct Capture {
     child: Child,
     pub pid: u32,
@@ -401,12 +421,8 @@ impl Capture {
                 return Err(format!("failed to launch ffmpeg ({}): {e}", ffmpeg.display()));
             }
         };
-        if let Some(f) = input.feeder.as_mut() {
-            if let Some(stdin) = child.stdin.take() {
-                f.attach(stdin);
-            } else {
-                f.stop();
-            }
+        if let Err(e) = attach_feeder(&mut input.feeder, &mut child) {
+            return Err(e);
         }
         let pid = child.id();
         let freq = qpc_freq();

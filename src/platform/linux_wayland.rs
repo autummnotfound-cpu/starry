@@ -9,8 +9,9 @@
 
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::pin::Pin;
 use std::process::ChildStdin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -22,7 +23,7 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use lamco_pipewire::{
     PipeWireThreadCommand, PipeWireThreadManager, PixelFormat, PwStreamState, StreamConfig,
     VideoFrame,
@@ -53,6 +54,9 @@ const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const STREAM_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Restore token file name under the app data directory.
 const RESTORE_TOKEN_FILE: &str = "portal_restore_token";
+/// How long the wizard's ScreenCast session stays cached after its capture
+/// test, so the capture started right after reuses it without a second picker.
+const PORTAL_REUSE_WINDOW: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------- detection
 
@@ -175,18 +179,101 @@ pub fn pack_frame(frame: &VideoFrame) -> Option<Vec<u8>> {
 
 struct PortalCapture {
     rt: tokio::runtime::Runtime,
-    _screencast: Screencast,
+    screencast: Screencast,
     session: Session<Screencast>,
 }
 
 impl PortalCapture {
-    fn close(self) {
+    fn open_remote(&self) -> Result<OwnedFd, String> {
+        self.rt
+            .block_on(self.screencast.open_pipe_wire_remote(
+                &self.session,
+                OpenPipeWireRemoteOptions::default(),
+            ))
+            .map_err(|e| format!("open PipeWire remote: {e}"))
+    }
+
+    fn close_now(self) {
         let PortalCapture {
             rt,
-            _screencast,
+            screencast: _,
             session,
         } = self;
         let _ = rt.block_on(session.close());
+    }
+}
+
+/// A ScreenCast session kept alive briefly after the wizard's capture test.
+/// The next capture reopens a PipeWire remote on the same portal session
+/// instead of showing the screen-share picker a second time.
+struct CachedPortal {
+    id: u64,
+    portal: PortalCapture,
+    node_id: u32,
+    serial: Option<u64>,
+    stored: Instant,
+}
+
+static PORTAL_CACHE: Mutex<Option<CachedPortal>> = Mutex::new(None);
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn portal_cache_fresh(stored: Instant, now: Instant) -> bool {
+    now.checked_duration_since(stored)
+        .map(|age| age <= PORTAL_REUSE_WINDOW)
+        .unwrap_or(false)
+}
+
+fn take_cached_portal() -> Option<(PortalCapture, u32, Option<u64>)> {
+    let entry = PORTAL_CACHE.lock().ok()?.take()?;
+    if portal_cache_fresh(entry.stored, Instant::now()) {
+        Some((entry.portal, entry.node_id, entry.serial))
+    } else {
+        entry.portal.close_now();
+        None
+    }
+}
+
+fn evict_cached_portal(id: u64) {
+    let expired = PORTAL_CACHE.lock().ok().and_then(|mut guard| {
+        if guard.as_ref().map(|entry| entry.id) == Some(id) {
+            guard.take()
+        } else {
+            None
+        }
+    });
+    if let Some(entry) = expired {
+        entry.portal.close_now();
+    }
+}
+
+fn stash_portal(portal: PortalCapture, node_id: u32, serial: Option<u64>) {
+    let id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut guard = match PORTAL_CACHE.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            portal.close_now();
+            return;
+        }
+    };
+    let old = guard.replace(CachedPortal {
+        id,
+        portal,
+        node_id,
+        serial,
+        stored: Instant::now(),
+    });
+    drop(guard);
+    if let Some(old) = old {
+        old.portal.close_now();
+    }
+    let spawned = thread::Builder::new()
+        .name("starry-portal-expire".into())
+        .spawn(move || {
+            thread::sleep(PORTAL_REUSE_WINDOW);
+            evict_cached_portal(id);
+        });
+    if spawned.is_err() {
+        evict_cached_portal(id);
     }
 }
 
@@ -201,8 +288,7 @@ fn map_cast_error(e: ashpd::Error) -> String {
     }
 }
 
-async fn open_screencast(
-) -> Result<(Screencast, Session<Screencast>, u32, Option<u64>, OwnedFd), String> {
+async fn open_screencast() -> Result<(Screencast, Session<Screencast>, u32, Option<u64>), String> {
     let proxy = Screencast::new()
         .await
         .map_err(|e| format!("ScreenCast portal unavailable: {e}"))?;
@@ -257,24 +343,43 @@ async fn open_screencast(
         let _ = std::fs::write(&token_path, tok);
     }
 
-    let fd = proxy
-        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
-        .await
-        .map_err(|e| format!("open PipeWire remote: {e}"))?;
-
-    Ok((proxy, session, node_id, serial, fd))
+    Ok((proxy, session, node_id, serial))
 }
 
 /// Portal-backed capture input: prompts for a monitor (first run), opens the
 /// PipeWire stream, waits for the first usable frame and returns FFmpeg's raw
-/// stdin arguments with a frame feeder attached.
+/// stdin arguments with a frame feeder attached. The portal session is closed
+/// as soon as the capture stops.
 pub fn portal_capture_input(_monitor: u32, _encoder: &str) -> Result<CaptureInput, String> {
+    portal_capture_input_with(_monitor, _encoder, false)
+}
+
+/// Wizard capture test variant: when the test ends, the portal session stays
+/// cached for `PORTAL_REUSE_WINDOW` so `portal_capture_input` can reopen the
+/// PipeWire remote without another picker dialog.
+pub fn portal_capture_input_test(_monitor: u32, _encoder: &str) -> Result<CaptureInput, String> {
+    portal_capture_input_with(_monitor, _encoder, true)
+}
+
+fn portal_capture_input_with(
+    _monitor: u32,
+    _encoder: &str,
+    keep_portal: bool,
+) -> Result<CaptureInput, String> {
+    if let Some((portal, node_id, serial)) = take_cached_portal() {
+        // A cached session may have gone stale (monitor unplugged, compositor
+        // ended the share); any failure here closes it and falls back to a
+        // fresh picker instead of surfacing the stale-session error.
+        if let Ok(input) = start_portal_stream(portal, node_id, serial, keep_portal) {
+            return Ok(input);
+        }
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("portal runtime: {e}"))?;
     let opened = rt.block_on(open_screencast());
-    let (screencast, session, node_id, serial, fd) = match opened {
+    let (screencast, session, node_id, serial) = match opened {
         Ok(v) => v,
         Err(e) => {
             rt.shutdown_background();
@@ -283,10 +388,28 @@ pub fn portal_capture_input(_monitor: u32, _encoder: &str) -> Result<CaptureInpu
     };
     let portal = PortalCapture {
         rt,
-        _screencast: screencast,
+        screencast,
         session,
     };
+    start_portal_stream(portal, node_id, serial, keep_portal)
+}
 
+/// Opens a PipeWire remote on `portal`, creates the video stream, waits for
+/// the first usable frame and starts the reader thread. Closes `portal` on
+/// every failure path.
+fn start_portal_stream(
+    portal: PortalCapture,
+    node_id: u32,
+    serial: Option<u64>,
+    keep_portal: bool,
+) -> Result<CaptureInput, String> {
+    let fd = match portal.open_remote() {
+        Ok(fd) => fd,
+        Err(e) => {
+            portal.close_now();
+            return Err(e);
+        }
+    };
     let raw_fd = std::os::fd::IntoRawFd::into_raw_fd(fd);
     let mut pw = match PipeWireThreadManager::new(raw_fd) {
         Ok(p) => p,
@@ -295,7 +418,7 @@ pub fn portal_capture_input(_monitor: u32, _encoder: &str) -> Result<CaptureInpu
             unsafe {
                 libc::close(raw_fd);
             }
-            portal.close();
+            portal.close_now();
             return Err(format!("connect to PipeWire: {e}"));
         }
     };
@@ -316,36 +439,42 @@ pub fn portal_capture_input(_monitor: u32, _encoder: &str) -> Result<CaptureInpu
         response_tx: resp_tx,
     }) {
         let _ = pw.shutdown();
-        portal.close();
+        portal.close_now();
         return Err(format!("create PipeWire stream: {e}"));
     }
     match resp_rx.recv_timeout(STREAM_REPLY_TIMEOUT) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             let _ = pw.shutdown();
-            portal.close();
+            portal.close_now();
             return Err(format!("create PipeWire stream: {e}"));
         }
         Err(_) => {
             let _ = pw.shutdown();
-            portal.close();
+            portal.close_now();
             return Err("PipeWire stream creation timed out".into());
         }
     }
 
     let deadline = Instant::now() + STREAM_READY_TIMEOUT;
     let mut first: Option<(u32, u32, Vec<u8>)> = None;
+    let mut streaming_seen = false;
     while Instant::now() < deadline {
-        if let Some(msg) = pw
-            .drain_state_events()
-            .into_iter()
-            .find_map(|ev| match ev.state {
-                PwStreamState::Error(msg) if ev.stream_id == STREAM_ID => Some(msg),
-                _ => None,
-            })
-        {
+        let mut error: Option<String> = None;
+        for ev in pw.drain_state_events() {
+            if ev.stream_id != STREAM_ID {
+                continue;
+            }
+            if let PwStreamState::Error(msg) = &ev.state {
+                error = Some(msg.clone());
+            }
+            if let PwStreamState::Streaming = ev.state {
+                streaming_seen = true;
+            }
+        }
+        if let Some(msg) = error {
             let _ = pw.shutdown();
-            portal.close();
+            portal.close_now();
             return Err(format!("PipeWire stream error: {msg}"));
         }
         let Some(frame) = pw.recv_frame_timeout(Duration::from_millis(250)) else {
@@ -361,12 +490,20 @@ pub fn portal_capture_input(_monitor: u32, _encoder: &str) -> Result<CaptureInpu
     }
     let Some((width, height, first_frame)) = first else {
         let _ = pw.shutdown();
-        portal.close();
+        portal.close_now();
         return Err(format!(
             "PipeWire delivered no usable video frames within {} s (needs a BGRx/BGRA/RGBx/RGBA CPU frame)",
             STREAM_READY_TIMEOUT.as_secs()
         ));
     };
+    // Drain whatever the state callback queued while the first frame was being
+    // packed so the reader starts with an empty queue and an accurate view of
+    // whether the stream already reached Streaming.
+    for ev in pw.drain_state_events() {
+        if ev.stream_id == STREAM_ID && matches!(ev.state, PwStreamState::Streaming) {
+            streaming_seen = true;
+        }
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let latest: Arc<Mutex<Option<Arc<Vec<u8>>>>> =
@@ -376,11 +513,13 @@ pub fn portal_capture_input(_monitor: u32, _encoder: &str) -> Result<CaptureInpu
         let latest = latest.clone();
         match thread::Builder::new()
             .name("starry-pw-reader".into())
-            .spawn(move || pipewire_reader(pw, latest, stop, width, height))
+            .spawn(move || {
+                pipewire_reader(pw, latest, stop, width, height, streaming_seen);
+            })
         {
             Ok(h) => h,
             Err(e) => {
-                portal.close();
+                portal.close_now();
                 return Err(format!("spawn PipeWire reader: {e}"));
             }
         }
@@ -392,11 +531,38 @@ pub fn portal_capture_input(_monitor: u32, _encoder: &str) -> Result<CaptureInpu
         reader: Some(reader),
         pump: None,
         portal: Some(portal),
+        node_id,
+        serial,
+        keep_portal,
     };
     Ok(CaptureInput {
         args: raw_input_args(width, height),
         feeder: Some(Box::new(feeder)),
     })
+}
+
+/// Whether a PipeWire stream state ends the capture. `Paused` / `Unconnected`
+/// only count once the stream has actually reached `Streaming`: the normal
+/// connect sequence emits Paused on the way up, and treating that as fatal
+/// would kill every capture at startup. After streaming, Paused means the
+/// compositor stopped producing (monitor off, screen locked, share revoked).
+fn stream_state_fatal(seen_streaming: &mut bool, state: &PwStreamState) -> bool {
+    match state {
+        PwStreamState::Streaming => {
+            *seen_streaming = true;
+            false
+        }
+        PwStreamState::Error(_) => true,
+        PwStreamState::Paused | PwStreamState::Unconnected => *seen_streaming,
+        PwStreamState::Connecting => false,
+    }
+}
+
+/// Frames from a different monitor resolution mean the compositor
+/// reconfigured the stream; the fixed-size rawvideo pipe into FFmpeg cannot
+/// follow, so the capture is ended with an error instead of dropping frames.
+fn frame_matches_stream(frame_w: u32, frame_h: u32, width: u32, height: u32) -> bool {
+    frame_w == width && frame_h == height
 }
 
 fn pipewire_reader(
@@ -405,13 +571,14 @@ fn pipewire_reader(
     stop: Arc<AtomicBool>,
     width: u32,
     height: u32,
+    mut streaming_seen: bool,
 ) {
     while !stop.load(Ordering::Acquire) {
-        let failed = pw
+        let fatal_state = pw
             .drain_state_events()
             .into_iter()
-            .any(|ev| ev.stream_id == STREAM_ID && matches!(ev.state, PwStreamState::Error(_)));
-        if failed {
+            .any(|ev| ev.stream_id == STREAM_ID && stream_state_fatal(&mut streaming_seen, &ev.state));
+        if fatal_state {
             // Stop the feeder too: dropping FFmpeg's stdin makes the capture
             // child exit with a visible error instead of repeating a stale frame.
             stop.store(true, Ordering::SeqCst);
@@ -424,8 +591,12 @@ fn pipewire_reader(
         while let Some(f) = pw.try_recv_frame() {
             newest = f;
         }
-        if !newest.is_valid() || newest.width != width || newest.height != height {
+        if !newest.is_valid() {
             continue;
+        }
+        if !frame_matches_stream(newest.width, newest.height, width, height) {
+            stop.store(true, Ordering::SeqCst);
+            break;
         }
         if let Some(packed) = pack_frame(&newest) {
             if let Ok(mut slot) = latest.lock() {
@@ -484,21 +655,26 @@ pub struct WaylandFeeder {
     reader: Option<JoinHandle<()>>,
     pump: Option<JoinHandle<()>>,
     portal: Option<PortalCapture>,
+    node_id: u32,
+    serial: Option<u64>,
+    /// Test captures keep the ScreenCast session cached for the capture that
+    /// follows; live captures close it immediately on stop.
+    keep_portal: bool,
 }
 
 impl FrameFeeder for WaylandFeeder {
-    fn attach(&mut self, stdin: ChildStdin) {
+    fn attach(&mut self, stdin: ChildStdin) -> Result<(), String> {
         if self.pump.is_some() {
-            return;
+            return Ok(());
         }
         let stop = self.stop.clone();
         let latest = self.latest.clone();
-        if let Ok(h) = thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("starry-pw-feeder".into())
             .spawn(move || pump_frames(stdin, latest, stop))
-        {
-            self.pump = Some(h);
-        }
+            .map_err(|e| format!("spawn frame pump: {e}"))?;
+        self.pump = Some(handle);
+        Ok(())
     }
 
     fn stop(&mut self) {
@@ -510,7 +686,11 @@ impl FrameFeeder for WaylandFeeder {
             let _ = h.join();
         }
         if let Some(p) = self.portal.take() {
-            p.close();
+            if self.keep_portal {
+                stash_portal(p, self.node_id, self.serial);
+            } else {
+                p.close_now();
+            }
         }
     }
 }
@@ -644,9 +824,76 @@ fn resume_states(states: &[HotkeyState; Hotkey::COUNT]) -> [HotkeyState; Hotkey:
     out
 }
 
+/// How a BindShortcuts failure is treated. `Cancelled` covers the portal
+/// answering with Cancelled/Other (the user dismissed the dialog or the
+/// portal refused that bind): the portal itself works, so stay on it with the
+/// affected actions Failed. Anything else (missing/old portal, D-Bus error)
+/// means GlobalShortcuts is unusable here and the caller falls back to X11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindErrorKind {
+    Cancelled,
+    Unavailable,
+}
+
+fn classify_bind_error(e: &ashpd::Error) -> BindErrorKind {
+    match e {
+        ashpd::Error::Response(ResponseError::Cancelled)
+        | ashpd::Error::Response(ResponseError::Other) => BindErrorKind::Cancelled,
+        _ => BindErrorKind::Unavailable,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalBindOutcome {
+    Done,
+    Unavailable,
+}
+
+fn shortcut_state(trigger_description: &str) -> HotkeyState {
+    if trigger_description.trim().is_empty() {
+        HotkeyState::Failed
+    } else {
+        HotkeyState::Active
+    }
+}
+
+/// Apply a global-shortcuts `ShortcutsChanged` payload to the published
+/// states. `shortcuts` holds `(id, has_trigger)` from the portal; empty
+/// triggers mean the compositor unbound that action. Returns whether anything
+/// changed so the caller only repaints then. Suspended sessions keep every
+/// action Paused and pick up the real state on Resume.
+fn apply_shortcuts_changed(
+    states: &mut [HotkeyState; Hotkey::COUNT],
+    shortcuts: &[(String, bool)],
+    suspended: bool,
+) -> bool {
+    if suspended {
+        return false;
+    }
+    let mut changed = false;
+    for (id, has_trigger) in shortcuts {
+        let Some(hk) = hotkey_from_shortcut_id(id) else {
+            continue;
+        };
+        let idx = hk.index();
+        if states[idx] == HotkeyState::Paused {
+            continue;
+        }
+        let next = if *has_trigger {
+            HotkeyState::Active
+        } else {
+            HotkeyState::Failed
+        };
+        if states[idx] != next {
+            states[idx] = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
 struct PortalShared {
     proxy: GlobalShortcuts,
-    session: Option<Session<GlobalShortcuts>>,
     st: Arc<Mutex<HotkeyStatus>>,
     tx: Sender<Hotkey>,
     wake: WakeFn,
@@ -667,109 +914,163 @@ impl PortalShared {
             guard.suspended = reg.suspended;
         }
     }
+}
 
-    async fn close_session(&mut self) {
-        if let Some(session) = self.session.take() {
-            let _ = session.close().await;
+/// Portal Closed signal, mapped to `()` so its payload type stays internal.
+type ClosedStream = Pin<Box<dyn Stream<Item = ()> + Send>>;
+/// GlobalShortcuts ShortcutsChanged stream reduced to `(id, has_trigger)`.
+type ChangedStream = Pin<Box<dyn Stream<Item = Vec<(String, bool)>> + Send>>;
+
+fn pending_closed() -> ClosedStream {
+    Box::pin(futures_util::stream::pending())
+}
+
+fn pending_changed() -> ChangedStream {
+    Box::pin(futures_util::stream::pending())
+}
+
+/// Close the current session (if any) and bind `reg.bindings` in a fresh one.
+/// One BindShortcuts per session, so a rebind never stacks prompts. Returns
+/// `Unavailable` when the portal itself failed (caller hands off to X11).
+async fn open_and_bind(
+    shared: &PortalShared,
+    reg: &mut Registration,
+    session: &mut Option<Session<GlobalShortcuts>>,
+    closed: &mut ClosedStream,
+) -> PortalBindOutcome {
+    let mut states = [HotkeyState::Failed; Hotkey::COUNT];
+    let mut requested: Vec<NewShortcut> = Vec::new();
+    let mut requested_hotkeys: Vec<(Hotkey, String)> = Vec::new();
+    for (hk, text) in &reg.bindings {
+        let idx = hk.index();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            states[idx] = HotkeyState::Pending;
+            continue;
         }
+        let Some(chord) = parse_chord(trimmed).ok() else {
+            continue;
+        };
+        let Some(trigger) = trigger_string(&chord) else {
+            continue;
+        };
+        // Two actions on the same chord: first requested wins.
+        if requested_hotkeys.iter().any(|(_, t)| *t == trigger) {
+            continue;
+        }
+        requested.push(
+            NewShortcut::new(shortcut_id(*hk), shortcut_description(*hk))
+                .preferred_trigger(Some(trigger.as_str())),
+        );
+        requested_hotkeys.push((*hk, trigger));
     }
 
-    /// Close the previous session and bind the current bindings in a fresh
-    /// one. One BindShortcuts per session, so a rebind never stacks prompts.
-    async fn bind_now(&mut self, reg: &mut Registration) {
-        let mut states = [HotkeyState::Failed; Hotkey::COUNT];
-        let mut requested: Vec<NewShortcut> = Vec::new();
-        let mut requested_hotkeys: Vec<(Hotkey, String)> = Vec::new();
-        for (hk, text) in &reg.bindings {
-            let idx = hk.index();
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                states[idx] = HotkeyState::Pending;
-                continue;
-            }
-            let Some(chord) = parse_chord(trimmed).ok() else {
-                continue;
-            };
-            let Some(trigger) = trigger_string(&chord) else {
-                continue;
-            };
-            // Two actions on the same chord: first requested wins.
-            if requested_hotkeys.iter().any(|(_, t)| *t == trigger) {
-                continue;
-            }
-            requested.push(
-                NewShortcut::new(shortcut_id(*hk), shortcut_description(*hk))
-                    .preferred_trigger(Some(trigger.as_str())),
-            );
-            requested_hotkeys.push((*hk, trigger));
-        }
+    if let Some(old) = session.take() {
+        let _ = old.close().await;
+    }
+    *closed = pending_closed();
 
-        self.close_session().await;
+    if requested.is_empty() {
+        reg.states = states;
+        shared.publish(reg);
+        return PortalBindOutcome::Done;
+    }
 
-        if requested.is_empty() {
+    let new_session = match shared
+        .proxy
+        .create_session(CreateSessionOptions::default())
+        .await
+    {
+        Ok(s) => s,
+        Err(_) => {
             reg.states = states;
-            self.publish(reg);
-            return;
+            shared.publish(reg);
+            return PortalBindOutcome::Unavailable;
         }
-
-        let session = match self
-            .proxy
-            .create_session(CreateSessionOptions::default())
-            .await
-        {
-            Ok(s) => s,
-            Err(_) => {
-                reg.states = states;
-                self.publish(reg);
-                return;
-            }
-        };
-        let result = {
-            let bind = tokio::time::timeout(
-                BIND_TIMEOUT,
-                self.proxy.bind_shortcuts(
-                    &session,
-                    &requested,
-                    None,
-                    BindShortcutsOptions::default(),
-                ),
-            )
-            .await;
-            match bind {
-                Ok(Ok(request)) => Some(request.response()),
-                Ok(Err(e)) => Some(Err(e)),
-                Err(_) => None,
-            }
-        };
-        match result {
-            Some(Ok(bound)) => {
-                self.session = Some(session);
-                for sc in bound.shortcuts() {
-                    if let Some(hk) = hotkey_from_shortcut_id(sc.id()) {
-                        if requested_hotkeys.iter().any(|(h, _)| *h == hk) {
-                            states[hk.index()] = if sc.trigger_description().trim().is_empty() {
-                                HotkeyState::Failed
-                            } else {
-                                HotkeyState::Active
-                            };
-                        }
+    };
+    let result = {
+        let bind = tokio::time::timeout(
+            BIND_TIMEOUT,
+            shared.proxy.bind_shortcuts(
+                &new_session,
+                &requested,
+                None,
+                BindShortcutsOptions::default(),
+            ),
+        )
+        .await;
+        match bind {
+            Ok(Ok(request)) => Some(request.response()),
+            Ok(Err(e)) => Some(Err(e)),
+            Err(_) => None,
+        }
+    };
+    match result {
+        Some(Ok(bound)) => {
+            for sc in bound.shortcuts() {
+                if let Some(hk) = hotkey_from_shortcut_id(sc.id()) {
+                    if requested_hotkeys.iter().any(|(h, _)| *h == hk) {
+                        states[hk.index()] = shortcut_state(sc.trigger_description());
                     }
                 }
-                reg.states = states;
             }
-            Some(Err(_)) => {
-                // Cancelled or portal-side failure: requestable actions stay Failed.
-                self.session = Some(session);
-                reg.states = states;
-            }
-            None => {
-                // Bind dialog unanswered for BIND_TIMEOUT: drop the session.
-                let _ = session.close().await;
-                reg.states = states;
+            reg.states = states;
+            match new_session.receive_closed().await {
+                Ok(stream) => {
+                    *session = Some(new_session);
+                    *closed = Box::pin(stream.map(|_| ()));
+                    shared.publish(reg);
+                    PortalBindOutcome::Done
+                }
+                Err(_) => {
+                    let _ = new_session.close().await;
+                    shared.publish(reg);
+                    PortalBindOutcome::Unavailable
+                }
             }
         }
-        self.publish(reg);
+        Some(Err(e)) => match classify_bind_error(&e) {
+            BindErrorKind::Cancelled => {
+                // Cancelled or portal-side refusal: requestable actions stay
+                // Failed, but the session is alive for a later rebind.
+                reg.states = states;
+                match new_session.receive_closed().await {
+                    Ok(stream) => {
+                        *session = Some(new_session);
+                        *closed = Box::pin(stream.map(|_| ()));
+                        shared.publish(reg);
+                        PortalBindOutcome::Done
+                    }
+                    Err(_) => {
+                        let _ = new_session.close().await;
+                        shared.publish(reg);
+                        PortalBindOutcome::Unavailable
+                    }
+                }
+            }
+            BindErrorKind::Unavailable => {
+                let _ = new_session.close().await;
+                reg.states = states;
+                shared.publish(reg);
+                PortalBindOutcome::Unavailable
+            }
+        },
+        None => {
+            // Bind dialog unanswered for BIND_TIMEOUT: drop the session.
+            let _ = new_session.close().await;
+            reg.states = states;
+            shared.publish(reg);
+            PortalBindOutcome::Done
+        }
     }
+}
+
+enum PortalEvent {
+    Activated(Option<Hotkey>),
+    Changed(Option<Vec<(String, bool)>>),
+    SessionClosed,
+    PortalGone,
+    Cmd(Option<HotkeyCmd>),
 }
 
 async fn portal_shortcuts_loop(
@@ -788,14 +1089,24 @@ async fn portal_shortcuts_loop(
         Err(_) => return PortalRun::Unavailable(cmd_rx, initial),
     };
     tokio::pin!(activated_stream);
-    let session = match proxy.create_session(CreateSessionOptions::default()).await {
-        Ok(s) => s,
-        Err(_) => return PortalRun::Unavailable(cmd_rx, initial),
+    let mut changed_stream: ChangedStream = match proxy.receive_shortcuts_changed().await {
+        Ok(s) => Box::pin(s.map(|c| {
+            c.shortcuts()
+                .iter()
+                .map(|sc| {
+                    (
+                        sc.id().to_string(),
+                        !sc.trigger_description().trim().is_empty(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })),
+        // Older portals without the signal: keep working, just no live updates.
+        Err(_) => pending_changed(),
     };
 
-    let mut shared = PortalShared {
+    let shared = PortalShared {
         proxy,
-        session: Some(session),
         st,
         tx,
         wake,
@@ -806,81 +1117,128 @@ async fn portal_shortcuts_loop(
         suspended: false,
         rebind_pending: false,
     };
+    let mut session: Option<Session<GlobalShortcuts>> = None;
+    let mut closed: ClosedStream = pending_closed();
 
     // Initial bind: the portal shows its shortcut permission dialog once.
     if has_requestable(&reg.bindings) {
-        shared.bind_now(&mut reg).await;
+        if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
+            == PortalBindOutcome::Unavailable
+        {
+            return PortalRun::Unavailable(cmd_rx, reg.bindings);
+        }
     } else {
         shared.publish(&reg);
     }
 
     loop {
-        let mut portal_gone = false;
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            act = activated_stream.next() => {
-                match act {
-                    Some(a) => {
-                        if !reg.suspended {
-                            if let Some(hk) = hotkey_from_shortcut_id(a.shortcut_id()) {
-                                if reg.states[hk.index()] == HotkeyState::Active
-                                    && shared.tx.send(hk).is_ok()
-                                {
-                                    (shared.wake)();
-                                }
-                            }
-                        }
-                    }
-                    None => portal_gone = true,
+            act = activated_stream.next() => match act {
+                Some(a) => PortalEvent::Activated(hotkey_from_shortcut_id(a.shortcut_id())),
+                None => PortalEvent::PortalGone,
+            },
+            chg = changed_stream.next() => PortalEvent::Changed(chg),
+            _ = closed.next() => PortalEvent::SessionClosed,
+            cmd = cmd_rx.recv() => PortalEvent::Cmd(cmd),
+        };
+        match event {
+            PortalEvent::Activated(Some(hk)) => {
+                if !reg.suspended
+                    && reg.states[hk.index()] == HotkeyState::Active
+                    && shared.tx.send(hk).is_ok()
+                {
+                    (shared.wake)();
                 }
             }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    None | Some(HotkeyCmd::Shutdown) => {
-                        shared.close_session().await;
-                        return PortalRun::Finished;
+            PortalEvent::Activated(None) => {}
+            PortalEvent::Changed(Some(shortcuts)) => {
+                if apply_shortcuts_changed(&mut reg.states, &shortcuts, reg.suspended) {
+                    shared.publish(&reg);
+                    (shared.wake)();
+                }
+            }
+            PortalEvent::Changed(None) => {
+                changed_stream = pending_changed();
+            }
+            PortalEvent::SessionClosed => {
+                // The compositor ended the session (share revoked, portal
+                // restarted). Rebuild it and bind the current chords again.
+                session = None;
+                closed = pending_closed();
+                if reg.suspended {
+                    reg.rebind_pending = true;
+                    reg.states = [HotkeyState::Paused; Hotkey::COUNT];
+                    shared.publish(&reg);
+                    (shared.wake)();
+                } else {
+                    reg.rebind_pending = false;
+                    if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
+                        == PortalBindOutcome::Unavailable
+                    {
+                        return PortalRun::Unavailable(cmd_rx, reg.bindings);
                     }
-                    Some(HotkeyCmd::Bind(new_bindings)) => {
-                        reg.bindings = new_bindings;
-                        if reg.suspended {
-                            // Applied on Resume so the bind dialog does not
-                            // pop up under the chord recorder.
-                            reg.rebind_pending = true;
-                            reg.states = [HotkeyState::Paused; Hotkey::COUNT];
-                            shared.publish(&reg);
-                        } else {
+                    (shared.wake)();
+                }
+            }
+            PortalEvent::PortalGone => {
+                if let Some(s) = session.take() {
+                    let _ = s.close().await;
+                }
+                return PortalRun::Unavailable(cmd_rx, reg.bindings);
+            }
+            PortalEvent::Cmd(cmd) => match cmd {
+                None | Some(HotkeyCmd::Shutdown) => {
+                    if let Some(s) = session.take() {
+                        let _ = s.close().await;
+                    }
+                    return PortalRun::Finished;
+                }
+                Some(HotkeyCmd::Bind(new_bindings)) => {
+                    reg.bindings = new_bindings;
+                    if reg.suspended {
+                        // Applied on Resume so the bind dialog does not
+                        // pop up under the chord recorder.
+                        reg.rebind_pending = true;
+                        reg.states = [HotkeyState::Paused; Hotkey::COUNT];
+                        shared.publish(&reg);
+                    } else {
+                        reg.rebind_pending = false;
+                        if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
+                            == PortalBindOutcome::Unavailable
+                        {
+                            return PortalRun::Unavailable(cmd_rx, reg.bindings);
+                        }
+                    }
+                }
+                Some(HotkeyCmd::Suspend) => {
+                    if !reg.suspended {
+                        reg.suspended = true;
+                        reg.states = pause_states(&reg.states);
+                        shared.publish(&reg);
+                    }
+                }
+                Some(HotkeyCmd::Resume) => {
+                    if reg.suspended {
+                        reg.suspended = false;
+                        // Only rebind when bindings actually changed while
+                        // suspended or the session was lost; a cancelled bind
+                        // dialog must not pop up again every time chord capture
+                        // ends.
+                        if reg.rebind_pending || session.is_none() {
                             reg.rebind_pending = false;
-                            shared.bind_now(&mut reg).await;
-                        }
-                    }
-                    Some(HotkeyCmd::Suspend) => {
-                        if !reg.suspended {
-                            reg.suspended = true;
-                            reg.states = pause_states(&reg.states);
+                            if open_and_bind(&shared, &mut reg, &mut session, &mut closed).await
+                                == PortalBindOutcome::Unavailable
+                            {
+                                return PortalRun::Unavailable(cmd_rx, reg.bindings);
+                            }
+                        } else {
+                            reg.states = resume_states(&reg.states);
                             shared.publish(&reg);
                         }
                     }
-                    Some(HotkeyCmd::Resume) => {
-                        if reg.suspended {
-                            reg.suspended = false;
-                            // Only rebind when bindings actually changed while
-                            // suspended; a cancelled bind dialog must not pop
-                            // up again every time chord capture ends.
-                            if reg.rebind_pending {
-                                reg.rebind_pending = false;
-                                shared.bind_now(&mut reg).await;
-                            } else {
-                                reg.states = resume_states(&reg.states);
-                                shared.publish(&reg);
-                            }
-                        }
-                    }
                 }
-            }
-        }
-        if portal_gone {
-            shared.close_session().await;
-            return PortalRun::Unavailable(cmd_rx, reg.bindings);
+            },
         }
     }
 }
@@ -1033,5 +1391,121 @@ mod tests {
             (Hotkey::Clip(1), "   ".into()),
         ];
         assert!(!has_requestable(&none));
+    }
+
+    #[test]
+    fn bind_errors_cancel_vs_unavailable() {
+        assert_eq!(
+            classify_bind_error(&ashpd::Error::Response(ResponseError::Cancelled)),
+            BindErrorKind::Cancelled
+        );
+        assert_eq!(
+            classify_bind_error(&ashpd::Error::Response(ResponseError::Other)),
+            BindErrorKind::Cancelled
+        );
+        assert_eq!(
+            classify_bind_error(&ashpd::Error::RequiresVersion(2, 1)),
+            BindErrorKind::Unavailable
+        );
+        assert_eq!(
+            classify_bind_error(&ashpd::Error::NoResponse),
+            BindErrorKind::Unavailable
+        );
+    }
+
+    #[test]
+    fn shortcut_state_follows_trigger_description() {
+        assert_eq!(shortcut_state("CTRL+r"), HotkeyState::Active);
+        assert_eq!(shortcut_state(""), HotkeyState::Failed);
+        assert_eq!(shortcut_state("   "), HotkeyState::Failed);
+    }
+
+    #[test]
+    fn shortcuts_changed_updates_active_and_failed_states() {
+        let mut states = [
+            HotkeyState::Active,
+            HotkeyState::Failed,
+            HotkeyState::Pending,
+            HotkeyState::Failed,
+        ];
+        let changed = apply_shortcuts_changed(
+            &mut states,
+            &[
+                ("clip0".into(), false),
+                ("clip1".into(), true),
+                ("nope".into(), true),
+            ],
+            false,
+        );
+        assert!(changed);
+        assert_eq!(
+            states,
+            [
+                HotkeyState::Failed,
+                HotkeyState::Active,
+                HotkeyState::Pending,
+                HotkeyState::Failed
+            ]
+        );
+        // No change when the same payload repeats and nothing moves.
+        assert!(!apply_shortcuts_changed(
+            &mut states,
+            &[("clip0".into(), false)],
+            false
+        ));
+        // Suspended sessions stay untouched.
+        let mut paused = [HotkeyState::Paused; Hotkey::COUNT];
+        assert!(!apply_shortcuts_changed(
+            &mut paused,
+            &[("long".into(), false)],
+            true
+        ));
+        assert_eq!(paused, [HotkeyState::Paused; Hotkey::COUNT]);
+    }
+
+    #[test]
+    fn pause_breaks_stream_only_after_streaming_started() {
+        let mut seen = false;
+        // Normal connect sequence: Paused while linking is not fatal.
+        assert!(!stream_state_fatal(&mut seen, &PwStreamState::Paused));
+        assert!(!stream_state_fatal(&mut seen, &PwStreamState::Connecting));
+        assert!(!stream_state_fatal(&mut seen, &PwStreamState::Streaming));
+        assert!(seen);
+        // After streaming, Paused / Unconnected mean the producer stopped.
+        assert!(stream_state_fatal(&mut seen, &PwStreamState::Paused));
+        assert!(stream_state_fatal(&mut seen, &PwStreamState::Unconnected));
+        // Error is fatal at any point, and Streaming re-arms a stream.
+        let mut fresh = false;
+        assert!(stream_state_fatal(
+            &mut fresh,
+            &PwStreamState::Error("gone".into())
+        ));
+        assert!(!stream_state_fatal(&mut fresh, &PwStreamState::Streaming));
+        assert!(stream_state_fatal(&mut fresh, &PwStreamState::Paused));
+    }
+
+    #[test]
+    fn frame_dimension_change_is_detected() {
+        assert!(frame_matches_stream(1920, 1080, 1920, 1080));
+        assert!(!frame_matches_stream(2560, 1440, 1920, 1080));
+        assert!(!frame_matches_stream(1920, 1200, 1920, 1080));
+    }
+
+    #[test]
+    fn portal_cache_window_is_bounded() {
+        let stored = Instant::now();
+        assert!(portal_cache_fresh(stored, stored));
+        assert!(portal_cache_fresh(
+            stored,
+            stored + PORTAL_REUSE_WINDOW
+        ));
+        assert!(!portal_cache_fresh(
+            stored,
+            stored + PORTAL_REUSE_WINDOW + Duration::from_millis(1)
+        ));
+        assert!(!portal_cache_fresh(
+            stored,
+            stored.checked_sub(Duration::from_millis(1)).unwrap()
+        ));
     }
 }

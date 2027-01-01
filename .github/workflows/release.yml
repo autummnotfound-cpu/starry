@@ -47,6 +47,7 @@ jobs:
         run: bash build-linux.sh
 
       - name: Publish to GitHub release
+        if: ${{ !startsWith(github.ref_name, 'wayland-ci') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}

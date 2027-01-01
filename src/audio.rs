@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-#[cfg(windows)]
 use std::time::Duration;
 
 use crate::platform::{qpc_freq, qpc_now};
@@ -639,7 +638,90 @@ unsafe fn run_loopback(
     Ok(())
 }
 
-// ---------------------------------------------------------------- Linux (PulseAudio / PipeWire monitor)
+// ---------------------------------------------------------------- Linux (PipeWire native monitor, parec fallback)
+
+/// Linux entry: capture the default sink's monitor natively over PipeWire
+/// (`stream.capture.sink` on the default sink), and fall back to `parec` when
+/// PipeWire capture is not available (plain PulseAudio, no PipeWire socket).
+#[cfg(target_os = "linux")]
+unsafe fn run_loopback(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    freq: i64,
+) -> Result<(), String> {
+    match run_loopback_pipewire(ring.clone(), status.clone(), stop.clone(), freq) {
+        Ok(()) => Ok(()),
+        Err(native_err) => {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            run_loopback_parec(ring, status, stop, freq)
+                .map_err(|parec_err| format!("{native_err}; parec fallback: {parec_err}"))
+        }
+    }
+}
+
+/// Native PipeWire monitor capture through `lamco-pipewire`'s audio engine:
+/// the stream is created with `stream.capture.sink=true` and no target node,
+/// so PipeWire links it to the default output sink's monitor — no `parec`
+/// binary, no PulseAudio compatibility layer. Samples arrive as 48 kHz stereo
+/// s16 and are stamped on the same frame-counter timeline the other backends
+/// use, so dropped/quiet periods stay gap-free in the ring.
+#[cfg(target_os = "linux")]
+fn run_loopback_pipewire(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    freq: i64,
+) -> Result<(), String> {
+    use lamco_pipewire::{spawn_audio_capture, AudioFormat, AudioSamples, CaptureConfig};
+
+    let config = CaptureConfig {
+        sample_rate: SAMPLE_RATE,
+        channels: CHANNELS as u32,
+        format: AudioFormat::I16,
+        buffer_frames: 1024,
+    };
+    let handle = spawn_audio_capture(config, None, 64)
+        .map_err(|e| format!("start PipeWire monitor capture: {e:#}"))?;
+    let anchor = qpc_now();
+    ring.lock().unwrap().seed_anchor(anchor);
+    {
+        let mut st = status.lock().unwrap();
+        *st = AudioStatus::Running(format!(
+            "{} Hz · {} ch · s16le (PipeWire monitor)",
+            SAMPLE_RATE, CHANNELS
+        ));
+    }
+
+    let mut frames_written: u64 = 0;
+    let result: Result<(), String> = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        let chunk = match handle.receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(c) => c,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err("PipeWire audio stream ended (no default output sink to monitor)".into());
+            }
+        };
+        let samples: Vec<f32> = match chunk {
+            AudioSamples::I16(v) => v.iter().map(|&s| s as f32 / 32_768.0).collect(),
+            AudioSamples::F32(v) => v,
+        };
+        let frames = samples.len() / CHANNELS;
+        if frames == 0 {
+            continue;
+        }
+        let qpc = anchor + ((frames_written as i128 * freq as i128) / SAMPLE_RATE as i128) as i64;
+        ring.lock().unwrap().write_packet(qpc, &samples[..frames * CHANNELS]);
+        frames_written += frames as u64;
+    };
+    handle.stop();
+    result
+}
 
 /// Record the default sink's monitor with `parec` (ships with pulseaudio-utils
 /// and PipeWire's pulse compatibility layer). The monitor stream is continuous
@@ -647,7 +729,7 @@ unsafe fn run_loopback(
 /// of the ring; `qpc` stamps are derived from a running frame counter anchored
 /// once at start, which keeps the timeline gap-free.
 #[cfg(target_os = "linux")]
-unsafe fn run_loopback(
+fn run_loopback_parec(
     ring: Arc<Mutex<AudioRing>>,
     status: Arc<Mutex<AudioStatus>>,
     stop: Arc<AtomicBool>,

@@ -44,7 +44,7 @@ libc = "0.2"
 # Native Wayland: XDG desktop portals (ScreenCast + GlobalShortcuts) and the
 # PipeWire remote stream they hand back. Linux-only; Windows never builds these.
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
-lamco-pipewire = "0.13"
+lamco-pipewire = { version = "0.13", features = ["audio"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 futures-util = "0.3"
 

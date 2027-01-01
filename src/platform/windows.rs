@@ -972,6 +972,12 @@ pub fn capture_input(monitor: u32, encoder: &str) -> Result<CaptureInput, String
     })
 }
 
+/// Windows has no portal session to keep alive between the wizard test and
+/// the real capture; same as `capture_input`.
+pub fn capture_input_test(monitor: u32, encoder: &str) -> Result<CaptureInput, String> {
+    capture_input(monitor, encoder)
+}
+
 // ---------------------------------------------------------------- autostart
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";

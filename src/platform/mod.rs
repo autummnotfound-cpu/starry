@@ -16,7 +16,9 @@ pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 /// start on `attach` and stop on `stop`, which must run once the ffmpeg child
 /// has exited or been killed.
 pub trait FrameFeeder: Send {
-    fn attach(&mut self, stdin: ChildStdin);
+    /// Start the worker that feeds `stdin`. Fails when the worker thread
+    /// cannot be spawned so the caller can tear the child down cleanly.
+    fn attach(&mut self, stdin: ChildStdin) -> Result<(), String>;
     fn stop(&mut self);
 }
 

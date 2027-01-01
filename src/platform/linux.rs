@@ -1097,6 +1097,16 @@ pub fn capture_input(monitor: u32, encoder: &str) -> Result<CaptureInput, String
     })
 }
 
+/// Wizard capture test: same as `capture_input`, but a portal capture keeps
+/// its ScreenCast session cached briefly after the test ends so the real
+/// capture can reuse it without showing the screen-share picker again.
+pub fn capture_input_test(monitor: u32, encoder: &str) -> Result<CaptureInput, String> {
+    if linux_wayland::wayland_session() {
+        return linux_wayland::portal_capture_input_test(monitor, encoder);
+    }
+    capture_input(monitor, encoder)
+}
+
 // ---------------------------------------------------------------- autostart (XDG)
 
 fn autostart_path() -> PathBuf {
