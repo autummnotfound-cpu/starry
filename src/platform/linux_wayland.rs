@@ -7,6 +7,7 @@
 //! pumps into FFmpeg's stdin as raw frames, and the compositor reports hotkey
 //! presses over D-Bus instead of a key grab.
 
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};

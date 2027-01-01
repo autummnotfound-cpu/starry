@@ -2,6 +2,13 @@
 
 1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player.
 
+## What's new in v1.3.0
+
+- **Native Wayland capture**: on a Wayland session Starry records through the XDG desktop portal (ScreenCast) and reads the compositor's PipeWire stream, pumping raw frames into FFmpeg at 60 fps and scaling/letterboxing to 1920×1080. The first capture shows the system screen-share picker; the choice is remembered with a restore token (`$XDG_CONFIG_HOME/starry/portal_restore_token`, or `~/.config/starry/portal_restore_token`). The monitor picker shows a single entry: `Display 1 · System screen share`.
+- **Native Wayland hotkeys**: global hotkeys go through the GlobalShortcuts portal, so the three clip hotkeys and the long-recording hotkey work in native Wayland windows, not just XWayland. Editing a hotkey rebinds through the portal; when capturing a new chord Starry pauses the portal bindings instead of letting them fire. If the GlobalShortcuts portal is unavailable, Starry falls back to X11 grabs (XWayland) automatically.
+- **No more Wayland banner**: the amber "Wayland session detected" warning is gone. Starry only warns when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set (no display server at all). X11 sessions keep the existing `x11grab` + `XGrabKey` path unchanged.
+- **New Linux build/runtime requirements**: PipeWire development headers (`libpipewire-0.3-dev`, `libspa-0.2-dev`) and Clang (`clang`, `libclang-dev`) for the PipeWire bindings; at runtime `pipewire` and the desktop portal (`xdg-desktop-portal` plus your desktop's backend, e.g. `xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, or `xdg-desktop-portal-wlr`).
+
 ## What's new in v1.2.1
 
 - **Linux capture fixed on FFmpeg 9**: dropped the input-side `-thread_queue_size` flag from the x11grab command. FFmpeg 9 made that option muxer-only and rejects it before `-i` ("cannot be applied to input url"), which broke the capture test and every capture start on Linux with FFmpeg 9 (exit code 234). Older FFmpeg versions accepted it; leaving it out works on both.
@@ -41,9 +48,17 @@ Runtime packages (Debian/Ubuntu names):
 sudo apt install ffmpeg pulseaudio-utils x11-xserver-utils
 ```
 
-- `ffmpeg` — capture and encoding (`x11grab`; `ffprobe`/`ffplay` ship with the same package)
+- `ffmpeg` — encoding (`ffprobe`/`ffplay` ship with the same package); capture uses `x11grab` on X11 and a PipeWire stream from the ScreenCast portal on Wayland
 - `pulseaudio-utils` — `parec` for recording what your speakers play (on PipeWire, install `pipewire-pulse`; its Pulse compatibility layer provides `parec` as well)
-- `x11-xserver-utils` — optional, provides `xrandr` for multi-monitor names and geometry. Without it Starry captures the whole X screen as Display 1.
+- `x11-xserver-utils` — optional, provides `xrandr` for multi-monitor names and geometry on X11. Without it Starry captures the whole X screen as Display 1.
+
+Wayland sessions also need the runtime pieces the portal and PipeWire stack provides:
+
+```
+sudo apt install pipewire xdg-desktop-portal xdg-desktop-portal-gnome   # or -kde / -wlr to match your desktop
+```
+
+The PipeWire libraries are linked into the Starry binary; building from source needs the development packages listed under **Build from source**.
 
 X11 hotkeys, the foreground-app label, and desktop integration are built into the Starry binary through `libX11` — no `xprop` or `x11-utils` package is needed.
 
@@ -59,13 +74,15 @@ sudo pacman -S --needed xorg-xrandr   # optional: multi-monitor discovery
 - `gtk3` — needed for the "choose folder" dialog
 - `xorg-xrandr` — optional, lets the Display picker list each monitor by name and capture only the selected output
 
-CachyOS's KDE Plasma defaults to Wayland. At the SDDM login screen pick the **Plasma (X11)** session (if it isn't listed, install `plasma-x11-session`, then reboot). Under Wayland the window opens and audio works, but native Wayland outputs cannot be grabbed by X11 tools and global grabs only reach XWayland windows. Starry shows an amber banner in the wizard when it detects that situation instead of failing silently.
+CachyOS's KDE Plasma defaults to Wayland, and Starry runs there natively: capture uses the ScreenCast portal + PipeWire and hotkeys use the GlobalShortcuts portal. An X11 session (`Plasma (X11)`, install `plasma-x11-session` if it isn't listed) still works through `x11grab` + `XGrabKey`. Starry only shows an amber banner in the wizard when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set (no display server at all).
 
-**Session requirements:** run Starry under **X11**, or under **XWayland** with global shortcuts permitted. Global hotkeys use `XGrabKey` on the X display and capture uses `x11grab`, so a pure Wayland session does not expose either. On GNOME Wayland, log into "Ubuntu on Xorg" (or equivalent). On KDE Plasma Wayland, XWayland apps may not receive global grabs unless the compositor allows them; an X11 session is the reliable choice.
+**Session requirements:** run Starry under **Wayland** (with `xdg-desktop-portal` and a portal backend that implements ScreenCast and GlobalShortcuts — GNOME, KDE Plasma, and wlroots compositors with `xdg-desktop-portal-wlr` all do) or under **X11** / **XWayland**. On Wayland the first capture opens the system screen-share picker; the selection is saved with a restore token so later starts skip the picker. Hotkeys are bound through the GlobalShortcuts portal (the desktop may ask you to confirm them once); if the portal is missing, Starry falls back to X11 grabs, which only see XWayland windows.
 
 Linux specifics:
 
-- **Multi-monitor.** With `xrandr` installed, Settings → Capture and the wizard list every monitor (`Display 1 · DP-1`, …). The selected monitor's geometry is passed directly to `x11grab` (`-video_size WxH` and `display+X,Y`) so laptop displays, ultrawides and side-by-side setups capture their own region and letterbox to 1920×1080. Without `xrandr`, Display 1 captures the full X screen. The monitor list is cached for 8 seconds.
+- **Wayland capture.** On a Wayland session Starry opens a ScreenCast portal session for a monitor, reads the PipeWire stream the compositor hands back, and pipes raw BGRx frames into FFmpeg at 60 fps (FFmpeg scales and letterboxes to 1920×1080). The first run shows the system picker; the restore token is stored in `$XDG_CONFIG_HOME/starry/portal_restore_token` (or `~/.config/starry/portal_restore_token`) so later captures reconnect without asking again. Cancel the picker and the wizard reports "screen share was cancelled". The monitor picker shows a single entry (`Display 1 · System screen share`), since the compositor chooses the screen.
+- **Wayland hotkeys.** Global shortcuts go through the GlobalShortcuts portal. While you record a new chord in the wizard or Settings, the portal bindings are paused so the keys reach the window, then rebound when capture ends. If the portal is unavailable, Starry falls back to X11 grabs on XWayland.
+- **Multi-monitor.** On X11, with `xrandr` installed, Settings → Capture and the wizard list every monitor (`Display 1 · DP-1`, …). The selected monitor's geometry is passed directly to `x11grab` (`-video_size WxH` and `display+X,Y`) so laptop displays, ultrawides and side-by-side setups capture their own region and letterbox to 1920×1080. Without `xrandr`, Display 1 captures the full X screen. The monitor list is cached for 8 seconds.
 - **System audio only.** `parec --device=@DEFAULT_MONITOR@` records the default sink's monitor; microphones are not recorded.
 - **Clip app labels** are read in-process from `_NET_ACTIVE_WINDOW` → `_NET_WM_PID` → `/proc/<pid>/comm` (with `WM_CLASS` as a fallback) every 350 ms; desktop shells, file managers, and Starry itself fall back to "Desktop".
 - **No tray icon.** Closing the window quits on Linux. The tray setting is hidden.
@@ -118,7 +135,7 @@ cargo build --release
 ```
 
 - **Windows package:** `powershell -ExecutionPolicy Bypass -File .\build.ps1` (set `FFMPEG_BIN` or `-FfmpegBin` if FFmpeg isn't at the default path). It refreshes `dist\Starry\` and `dist\Starry-Setup.zip`.
-- **Linux package:** `bash build-linux.sh` on a Linux host with `pkg-config`, `libgtk-3-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, `libwayland-dev`. Output: `dist/Starry-Linux-x86_64.tar.gz`.
+- **Linux package:** `bash build-linux.sh` on a Linux host with `pkg-config`, `libgtk-3-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, `libwayland-dev`, `libpipewire-0.3-dev`, `libspa-0.2-dev`, `clang`, `libclang-dev`. Output: `dist/Starry-Linux-x86_64.tar.gz`.
 - **CI:** pushing a `v*` tag runs the unit tests (`cargo test --release --locked`), builds the Linux tarball on `ubuntu-24.04`, and attaches it to that GitHub release (`.github/workflows/release.yml`). It can also be run manually for an existing tag.
 - **Selftest:** `Starry.exe --selftest` (Windows) or `./Starry --selftest` (Linux). Needs FFmpeg/ffprobe on PATH or configured; exits 0 on pass.
 
@@ -127,7 +144,7 @@ cargo build --release
 - Microphones are never recorded; audio is the system output only.
 - Sidecars are plain JSON (`kind`, duration, start time, source app label, codec info) and are ignored by players.
 - Windows screen capture uses DXGI Desktop Duplication; if the desktop is fully static FFmpeg slows to a trickle, which is normal.
-- Linux runtime behaviour (PulseAudio monitor, x11grab, XGrabKey) is built and packaged in CI; if `parec` is missing the audio chip reports the exact error rather than failing silently.
+- Linux runtime behaviour (PulseAudio monitor, x11grab/XGrabKey on X11, ScreenCast + PipeWire and GlobalShortcuts portals on Wayland) is built and packaged in CI; if `parec` is missing the audio chip reports the exact error rather than failing silently.
 
 ## License
 
