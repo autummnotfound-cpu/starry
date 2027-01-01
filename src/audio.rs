@@ -683,7 +683,7 @@ fn run_loopback_pipewire(
         format: AudioFormat::I16,
         buffer_frames: 1024,
     };
-    let handle = spawn_audio_capture(config, None, 64)
+    let mut handle = spawn_audio_capture(config, None, 64)
         .map_err(|e| format!("start PipeWire monitor capture: {e:#}"))?;
     let anchor = qpc_now();
     ring.lock().unwrap().seed_anchor(anchor);
