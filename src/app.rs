@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use crate::audio::{AudioService, AudioStatus};
-use crate::capture::{spawn_probe, Capture, ProbeState, Segment};
+use crate::capture::{spawn_probe, test_capture, Capture, CaptureTest, ProbeState, Segment};
 use crate::clips::{
     audio_frames_for, base_name_for, create_staging, delete_clip, format_base_name,
     format_duration, format_size, kind_label, kind_secs, now_iso, scan_library, stage_into,
@@ -26,9 +26,10 @@ use crate::config::{
 };
 use crate::platform::{
     self, chord_from_parts, find_ffmpeg, foreground_game_label, hide_console, monitor_count,
-    open_folder, open_url, open_with_default, show_in_folder, spawn_hotkey_thread, spawn_tray,
-    trim_working_set, validate_chord, Hotkey, HotkeyCmd, HotkeyHandle, HotkeyState, HotkeyStatus,
-    Metrics, ResourceSampler, TrayCmd, TrayEvent, TrayHandle, TrayInfo,
+    monitor_label, open_folder, open_url, open_with_default, session_warning, show_in_folder,
+    spawn_hotkey_thread, spawn_tray, trim_working_set, validate_chord, Hotkey, HotkeyCmd,
+    HotkeyHandle, HotkeyState, HotkeyStatus, Metrics, ResourceSampler, TrayCmd, TrayEvent,
+    TrayHandle, TrayInfo, WakeFn,
 };
 use crate::recording::AudioDumper;
 
@@ -101,25 +102,73 @@ struct SaveOutcome {
 
 struct Wizard {
     step: usize,
+    /// When the current step was entered; drives the step fade-in.
+    step_at: Instant,
     monitor: u32,
     clips_dir: String,
     filename_format: String,
     clips: [ClipSlot; CLIP_COUNT],
     long_hotkey: String,
+    start_with_login: bool,
     error: Option<String>,
+    test: CaptureTestState,
+    test_rx: Option<Receiver<Result<CaptureTest, String>>>,
+    test_tex: Option<TextureHandle>,
+    test_for: Option<(u32, String)>,
+    folder: FolderState,
+    folder_rx: Option<Receiver<Result<String, String>>>,
+    folder_for: Option<String>,
+    folder_due: Option<Instant>,
+}
+
+enum CaptureTestState {
+    Idle,
+    Running,
+    Done(CaptureTest),
+    Failed(String),
+}
+
+enum FolderState {
+    Idle,
+    Checking,
+    Ok(String),
+    Err(String),
 }
 
 impl Wizard {
     fn from_config(cfg: &Config) -> Self {
+        let now = Instant::now();
         Self {
             step: 0,
+            step_at: now,
             monitor: cfg.monitor,
             clips_dir: cfg.clips_dir.clone(),
             filename_format: cfg.filename_format.clone(),
             clips: cfg.clips.clone(),
             long_hotkey: cfg.long_hotkey.clone(),
+            start_with_login: cfg.start_with_login,
             error: None,
+            test: CaptureTestState::Idle,
+            test_rx: None,
+            test_tex: None,
+            test_for: None,
+            folder: FolderState::Idle,
+            folder_rx: None,
+            folder_for: Some(cfg.clips_dir.trim().to_string()),
+            folder_due: Some(now),
         }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(self.test, CaptureTestState::Running)
+            || self.folder_busy()
+            || self.test_rx.is_some()
+    }
+
+    fn folder_busy(&self) -> bool {
+        matches!(self.folder, FolderState::Checking)
+            || self.folder_due.is_some()
+            || self.folder_rx.is_some()
     }
 }
 
@@ -193,9 +242,16 @@ fn tray_info_for(cfg: &Config, capturing: bool, recording: bool) -> TrayInfo {
     }
 }
 
+struct ThumbJob {
+    path: PathBuf,
+    ffmpeg: PathBuf,
+    seek: f64,
+}
+
 // ------------------------------------------------------------------ app
 
 pub struct StarryApp {
+    ctx: egui::Context,
     cfg: Config,
     saved_cfg: Config,
     page: Page,
@@ -206,6 +262,11 @@ pub struct StarryApp {
     capture: Option<Capture>,
     capture_failed: Option<String>,
     encoder_used: Option<String>,
+    capture_starting: bool,
+    capture_gen: u64,
+    capture_tx: Sender<(u64, Result<Capture, String>)>,
+    capture_rx: Receiver<(u64, Result<Capture, String>)>,
+    last_hotkey_at: [Option<Instant>; Hotkey::COUNT],
     hotkey_rx: Receiver<Hotkey>,
     hotkey_status: Arc<Mutex<HotkeyStatus>>,
     hotkey_handle: HotkeyHandle,
@@ -228,13 +289,18 @@ pub struct StarryApp {
     tray_hidden_once: bool,
     allow_close: bool,
     thumbs: HashMap<PathBuf, ThumbState>,
-    thumb_tx: Sender<(PathBuf, Option<Vec<u8>>)>,
     thumb_rx: Receiver<(PathBuf, Option<Vec<u8>>)>,
+    thumb_job_tx: Sender<ThumbJob>,
 }
 
 impl StarryApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_theme(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        let wake: WakeFn = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
         let mut cfg = Config::load();
         // The OS autostart entry is the truth for the toggle; a stale config flag
         // (entry removed by hand, profile restored elsewhere) is corrected here.
@@ -248,7 +314,12 @@ impl StarryApp {
         let audio = AudioService::start_with_ring(cfg.ring_seconds());
         let (hk_tx, hotkey_rx) = mpsc::channel();
         let hotkey_status = Arc::new(Mutex::new(HotkeyStatus::default()));
-        let hotkey_handle = spawn_hotkey_thread(hk_tx, cfg.hotkey_pairs(), hotkey_status.clone());
+        let hotkey_handle = spawn_hotkey_thread(
+            hk_tx,
+            cfg.hotkey_pairs(),
+            hotkey_status.clone(),
+            wake.clone(),
+        );
         let clips = scan_library(Path::new(&cfg.clips_dir));
         let (save_tx, save_rx) = mpsc::channel();
         let wizard = if cfg.setup_complete {
@@ -257,12 +328,31 @@ impl StarryApp {
             Some(Wizard::from_config(&cfg))
         };
         let tray_info = tray_info_for(&cfg, false, false);
-        let (tray, tray_rx) = match spawn_tray(tray_info.clone()) {
+        let (tray, tray_rx) = match spawn_tray(tray_info.clone(), wake) {
             Some((handle, rx)) => (Some(handle), Some(rx)),
             None => (None, None),
         };
         let (thumb_tx, thumb_rx) = mpsc::channel();
+        let (thumb_job_tx, thumb_job_rx) = mpsc::channel::<ThumbJob>();
+        let thumb_job_rx = Arc::new(Mutex::new(thumb_job_rx));
+        for _ in 0..2 {
+            let rx = thumb_job_rx.clone();
+            let tx = thumb_tx.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || loop {
+                let job = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => break,
+                };
+                let Ok(job) = job else { break };
+                let data = thumbnail_rgba(&job.ffmpeg, &job.path, THUMB_W, THUMB_H, job.seek);
+                let _ = tx.send((job.path, data));
+                ctx.request_repaint();
+            });
+        }
+        let (capture_tx, capture_rx) = mpsc::channel();
         Self {
+            ctx,
             cfg,
             saved_cfg,
             page: Page::Home,
@@ -273,6 +363,11 @@ impl StarryApp {
             capture: None,
             capture_failed: None,
             encoder_used: None,
+            capture_starting: false,
+            capture_gen: 0,
+            capture_tx,
+            capture_rx,
+            last_hotkey_at: [None; Hotkey::COUNT],
             hotkey_rx,
             hotkey_status,
             hotkey_handle,
@@ -295,8 +390,8 @@ impl StarryApp {
             tray_hidden_once: false,
             allow_close: false,
             thumbs: HashMap::new(),
-            thumb_tx,
             thumb_rx,
+            thumb_job_tx,
         }
     }
 
@@ -410,6 +505,16 @@ impl StarryApp {
         }
 
         while let Ok(hk) = self.hotkey_rx.try_recv() {
+            // Linux X11 auto-repeat delivers a stream of KeyPress events for a
+            // held chord; coalesce anything inside 300 ms per action.
+            let idx = hk.index();
+            let now = Instant::now();
+            if let Some(last) = self.last_hotkey_at[idx] {
+                if now.duration_since(last) < Duration::from_millis(300) {
+                    continue;
+                }
+            }
+            self.last_hotkey_at[idx] = Some(now);
             match hk {
                 Hotkey::Clip(i) => {
                     let secs = self
@@ -447,6 +552,27 @@ impl StarryApp {
                     self.refresh_clips();
                 }
                 Err(e) => self.notice(NoticeKind::Error, format!("Save failed: {e}")),
+            }
+        }
+
+        // Capture startup runs on a worker thread (process spawn + 400 ms warm-up
+        // + stale session cleanup). A result from an older generation is dropped.
+        while let Ok((gen, res)) = self.capture_rx.try_recv() {
+            self.capture_starting = false;
+            if gen != self.capture_gen {
+                continue;
+            }
+            match res {
+                Ok(cap) => {
+                    self.encoder_used = Some(cap.encoder.clone());
+                    self.capture = Some(cap);
+                    self.capture_failed = None;
+                    self.last_metrics_at = None;
+                }
+                Err(e) => {
+                    self.capture_failed = Some(e.clone());
+                    self.notice(NoticeKind::Error, format!("Capture failed: {e}"));
+                }
             }
         }
 
@@ -490,6 +616,7 @@ impl StarryApp {
             && self.wizard.is_none()
             && self.capture.is_none()
             && self.capture_failed.is_none()
+            && !self.capture_starting
         {
             let state = self.probe.lock().unwrap().clone();
             match state {
@@ -531,10 +658,157 @@ impl StarryApp {
             self.last_trim_at = Some(Instant::now());
         }
 
+        self.tick_wizard(ctx);
         self.prune_notices();
-        // Only a live recording needs fast repaints (REC timer, segment boundary).
-        let interval = if self.recording.is_some() { 33 } else { 200 };
+        // Fast cadence only when something is actually moving: the REC timer, the
+        // wizard fade/spinner/checks, or a capture that is starting up. Idle sits
+        // at 2 fps, so the window stays out of the way on CPU.
+        let wizard_animating = self
+            .wizard
+            .as_ref()
+            .map(|w| w.step_at.elapsed() < Duration::from_millis(260))
+            .unwrap_or(false);
+        let wizard_busy = self.wizard.as_ref().map(|w| w.is_busy()).unwrap_or(false);
+        let starting = self.cfg.setup_complete
+            && self.wizard.is_none()
+            && self.capture.is_none()
+            && self.capture_failed.is_none();
+        let interval = if self.recording.is_some() || wizard_busy || wizard_animating || starting {
+            33
+        } else if self.saves_in_flight > 0 || !self.notices.is_empty() {
+            200
+        } else {
+            500
+        };
         ctx.request_repaint_after(Duration::from_millis(interval));
+    }
+
+    /// Advances the wizard's background work: capture-test results, folder
+    /// write checks (debounced 320 ms after an edit), and invalidation when the
+    /// chosen display/encoder changes.
+    fn tick_wizard(&mut self, ctx: &egui::Context) {
+        let Some(mut w) = self.wizard.take() else {
+            return;
+        };
+        let encoder_now = match &*self.probe.lock().unwrap() {
+            ProbeState::Done(e) => Some(e.clone()),
+            _ => None,
+        };
+        if let Some((m, e)) = w.test_for.clone() {
+            if m != w.monitor || Some(&e) != encoder_now.as_ref() {
+                w.test = CaptureTestState::Idle;
+                w.test_rx = None;
+                w.test_tex = None;
+                w.test_for = None;
+            }
+        }
+        if let Some(rx) = w.test_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(test)) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [test.preview_w as usize, test.preview_h as usize],
+                        &test.preview_rgba,
+                    );
+                    w.test_tex = Some(ctx.load_texture(
+                        "wizard_capture_test",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    w.test = CaptureTestState::Done(test);
+                }
+                Ok(Err(e)) => {
+                    w.test = CaptureTestState::Failed(e);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    w.test_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    w.test =
+                        CaptureTestState::Failed("capture test stopped unexpectedly".into());
+                }
+            }
+        }
+
+        let dir_text = w.clips_dir.trim().to_string();
+        if w.folder_for.as_deref() != Some(dir_text.as_str()) {
+            w.folder_for = Some(dir_text.clone());
+            w.folder_rx = None;
+            w.folder_due = Some(Instant::now() + Duration::from_millis(320));
+            w.folder = FolderState::Idle;
+        }
+        if let Some(rx) = w.folder_rx.take() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    w.folder = match res {
+                        Ok(msg) => FolderState::Ok(msg),
+                        Err(e) => FolderState::Err(e),
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => w.folder_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    w.folder = FolderState::Err("folder check stopped unexpectedly".into());
+                }
+            }
+        }
+        if let Some(due) = w.folder_due {
+            if Instant::now() >= due && w.folder_rx.is_none() {
+                w.folder_due = None;
+                if dir_text.is_empty() {
+                    w.folder = FolderState::Err("Choose a clips folder.".into());
+                } else {
+                    w.folder = FolderState::Checking;
+                    let (tx, rx) = mpsc::channel();
+                    let path = PathBuf::from(&dir_text);
+                    let repaint = ctx.clone();
+                    thread::spawn(move || {
+                        let _ = tx.send(check_folder(&path));
+                        repaint.request_repaint();
+                    });
+                    w.folder_rx = Some(rx);
+                }
+            }
+        }
+        self.wizard = Some(w);
+    }
+
+    /// Launches the live capture test for the wizard's current display/encoder.
+    fn start_capture_test(&mut self, w: &mut Wizard) {
+        if matches!(w.test, CaptureTestState::Running) {
+            return;
+        }
+        w.error = None;
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
+            w.test = CaptureTestState::Failed(format!("{} not found", platform::FFMPEG_EXE));
+            w.test_tex = None;
+            return;
+        };
+        let enc = match &*self.probe.lock().unwrap() {
+            ProbeState::Done(e) => e.clone(),
+            ProbeState::Pending => {
+                w.test =
+                    CaptureTestState::Failed("Still probing encoders — try again in a moment.".into());
+                w.test_tex = None;
+                return;
+            }
+            ProbeState::Failed(e) => {
+                w.test = CaptureTestState::Failed(format!("No working encoder: {e}"));
+                w.test_tex = None;
+                return;
+            }
+        };
+        let monitor = w.monitor;
+        let bitrate = self.cfg.bitrate_mbps;
+        let (tx, rx) = mpsc::channel();
+        w.test_rx = Some(rx);
+        w.test = CaptureTestState::Running;
+        w.test_tex = None;
+        w.test_for = Some((monitor, enc.clone()));
+        let repaint = self.ctx.clone();
+        thread::spawn(move || {
+            let res = test_capture(&ffmpeg, &enc, monitor, bitrate, &local_dir());
+            let _ = tx.send(res);
+            repaint.request_repaint();
+        });
     }
 
     /// Plays a saved clip in the bundled ffplay window so playback does not depend
@@ -698,13 +972,22 @@ impl StarryApp {
         };
         self.thumbs
             .insert(entry.path.clone(), ThumbState::Loading);
-        let tx = self.thumb_tx.clone();
-        let path = entry.path.clone();
         let seek = 0.5_f64.min((entry.meta.duration_secs * 0.25).max(0.0));
-        thread::spawn(move || {
-            let data = thumbnail_rgba(&ffmpeg, &path, THUMB_W, THUMB_H, seek);
-            let _ = tx.send((path, data));
+        let _ = self.thumb_job_tx.send(ThumbJob {
+            path: entry.path.clone(),
+            ffmpeg,
+            seek,
         });
+    }
+
+    /// Drops the running capture and invalidates any startup still in flight.
+    /// The in-flight worker keeps `capture_starting` set until it reports back,
+    /// so a new start never races the previous one on the same session folder.
+    fn invalidate_capture(&mut self) {
+        self.capture = None;
+        self.capture_failed = None;
+        self.encoder_used = None;
+        self.capture_gen = self.capture_gen.wrapping_add(1);
     }
 
     fn start_capture_with(&mut self, encoder: &str) {
@@ -719,38 +1002,36 @@ impl StarryApp {
             );
             return;
         };
-        let ring_root = local_dir().join("ring");
-        let session = ring_root.join(format!("session_{}", std::process::id()));
-        if let Ok(rd) = fs::read_dir(&ring_root) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p != session {
-                    let name = ent.file_name().to_string_lossy().to_string();
-                    if p.is_dir() && name.starts_with("session_") {
-                        let _ = fs::remove_dir_all(&p);
+        if self.capture_starting {
+            return;
+        }
+        self.capture_starting = true;
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        let gen = self.capture_gen;
+        let monitor = self.cfg.monitor;
+        let bitrate = self.cfg.bitrate_mbps;
+        let keep = self.cfg.keep_segments;
+        let encoder = encoder.to_string();
+        let tx = self.capture_tx.clone();
+        let repaint = self.ctx.clone();
+        thread::spawn(move || {
+            let ring_root = local_dir().join("ring");
+            let session = ring_root.join(format!("session_{}", std::process::id()));
+            if let Ok(rd) = fs::read_dir(&ring_root) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p != session {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if p.is_dir() && name.starts_with("session_") {
+                            let _ = fs::remove_dir_all(&p);
+                        }
                     }
                 }
             }
-        }
-        match Capture::start(
-            &ffmpeg,
-            &session,
-            encoder,
-            self.cfg.monitor,
-            self.cfg.bitrate_mbps,
-            self.cfg.keep_segments,
-        ) {
-            Ok(cap) => {
-                self.capture = Some(cap);
-                self.encoder_used = Some(encoder.to_string());
-                self.capture_failed = None;
-                self.last_metrics_at = None;
-            }
-            Err(e) => {
-                self.capture_failed = Some(e.clone());
-                self.notice(NoticeKind::Error, format!("Capture failed: {e}"));
-            }
-        }
+            let res = Capture::start(&ffmpeg, &session, &encoder, monitor, bitrate, keep);
+            let _ = tx.send((gen, res));
+            repaint.request_repaint();
+        });
     }
 
     // -------------------------------------------------------------- clips
@@ -1019,14 +1300,19 @@ impl StarryApp {
             return;
         }
         for (i, slot) in self.cfg.clips.iter().enumerate() {
+            if slot.hotkey.trim().is_empty() {
+                continue;
+            }
             if let Err(e) = validate_chord(&slot.hotkey) {
                 self.notice(NoticeKind::Error, format!("Clip {} hotkey: {e}", i + 1));
                 return;
             }
         }
-        if let Err(e) = validate_chord(&self.cfg.long_hotkey) {
-            self.notice(NoticeKind::Error, format!("Long recording hotkey: {e}"));
-            return;
+        if !self.cfg.long_hotkey.trim().is_empty() {
+            if let Err(e) = validate_chord(&self.cfg.long_hotkey) {
+                self.notice(NoticeKind::Error, format!("Long recording hotkey: {e}"));
+                return;
+            }
         }
         if let Some(dup) = self.cfg.duplicate_hotkey() {
             self.notice(
@@ -1077,13 +1363,9 @@ impl StarryApp {
         if ff_changed {
             self.ffmpeg = find_ffmpeg(self.cfg.ffmpeg_path.as_deref());
             self.probe = spawn_probe(self.ffmpeg.clone());
-            self.capture = None;
-            self.capture_failed = None;
-            self.encoder_used = None;
+            self.invalidate_capture();
         } else if capture_changed {
-            self.capture = None;
-            self.capture_failed = None;
-            self.encoder_used = None;
+            self.invalidate_capture();
         } else if let Some(cap) = self.capture.as_mut() {
             // normalize() raised keep_segments to cover the longest clip slot.
             cap.keep_segments = self.cfg.keep_segments;
@@ -1111,9 +1393,15 @@ impl StarryApp {
         validate_filename_format(&w.filename_format)
             .map_err(|e| format!("File name format: {e}"))?;
         for (i, slot) in w.clips.iter().enumerate() {
+            if slot.hotkey.trim().is_empty() {
+                continue;
+            }
             validate_chord(&slot.hotkey).map_err(|e| format!("Clip {} hotkey: {e}", i + 1))?;
         }
-        validate_chord(&w.long_hotkey).map_err(|e| format!("Long recording hotkey: {e}"))?;
+        if !w.long_hotkey.trim().is_empty() {
+            validate_chord(&w.long_hotkey)
+                .map_err(|e| format!("Long recording hotkey: {e}"))?;
+        }
         let mut draft = self.cfg.clone();
         draft.clips = w.clips.clone();
         draft.long_hotkey = w.long_hotkey.clone();
@@ -1124,15 +1412,27 @@ impl StarryApp {
         draft.clips_dir = dir_text;
         draft.filename_format = w.filename_format.trim().to_string();
         draft.setup_complete = true;
+        draft.start_with_login = w.start_with_login;
         for slot in draft.clips.iter_mut() {
             slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
         }
         draft.normalize();
         let dir = PathBuf::from(&draft.clips_dir);
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create clips folder: {e}"))?;
-        draft.save().map_err(|e| format!("Could not save settings: {e}"))?;
 
         let old = self.saved_cfg.clone();
+        let autostart_changed = old.start_with_login != draft.start_with_login;
+        if autostart_changed {
+            platform::set_autostart(draft.start_with_login)
+                .map_err(|e| format!("Start with login: {e}"))?;
+        }
+        if let Err(e) = draft.save() {
+            if autostart_changed {
+                let _ = platform::set_autostart(old.start_with_login);
+            }
+            return Err(format!("Could not save settings: {e}"));
+        }
+
         self.cfg = draft;
         self.saved_cfg = self.cfg.clone();
         if old.clips_dir != self.cfg.clips_dir {
@@ -1140,9 +1440,7 @@ impl StarryApp {
             self.refresh_clips();
         }
         if old.monitor != self.cfg.monitor {
-            self.capture = None;
-            self.capture_failed = None;
-            self.encoder_used = None;
+            self.invalidate_capture();
         } else if let Some(cap) = self.capture.as_mut() {
             cap.keep_segments = self.cfg.keep_segments;
         }
@@ -1203,7 +1501,7 @@ impl StarryApp {
                 ui.horizontal(|ui| {
                     let (tick, _) =
                         ui.allocate_exact_size(Vec2::new(4.0, 15.0), egui::Sense::hover());
-                    ui.painter().rect_filled(tick, CornerRadius::same(2), ACCENT);
+                    paint_gradient_rect(ui.painter(), tick, CornerRadius::same(2), ACCENT, VIOLET, true);
                     ui.add_space(2.0);
                     ui.label(label_semibold(16.0, TEXT, title));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1231,10 +1529,12 @@ impl StarryApp {
                     });
                 });
                 let r = ui.max_rect();
-                ui.painter().hline(
-                    (r.left() - 22.0)..=(r.right() + 22.0),
+                paint_fade_hline(
+                    ui.painter(),
+                    r.left() - 22.0,
+                    r.right() + 22.0,
                     r.bottom() + 11.5,
-                    Stroke::new(1.0_f32, BORDER_SOFT),
+                    BORDER,
                 );
             });
     }
@@ -1368,6 +1668,7 @@ impl StarryApp {
                         .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(Margin::same(12))
+                        .shadow(card_shadow())
                         .show(ui, |ui| {
                             ui.set_min_width((inner_w - 26.0).max(80.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
@@ -1527,6 +1828,7 @@ impl StarryApp {
                 .stroke(Stroke::new(1.0_f32, rec_stroke))
                 .corner_radius(CornerRadius::same(16))
                 .inner_margin(Margin::same(14))
+                .shadow(card_shadow())
                 .show(ui, |ui| {
                     let desc = if rec_pending {
                         "Finishing the current segment…".to_string()
@@ -1665,7 +1967,12 @@ impl StarryApp {
                         ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let hover = resp.hovered();
-                    let p = ui.painter_at(rect);
+                    let p = ui.painter_at(rect.expand(10.0));
+                    p.rect_filled(
+                        rect.translate(Vec2::new(0.0, 5.0)).expand(1.0),
+                        CornerRadius::same(14),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 62),
+                    );
                     p.rect_filled(
                         rect,
                         CornerRadius::same(13),
@@ -1818,7 +2125,7 @@ impl StarryApp {
                 kv(
                     ui,
                     "Display",
-                    &format!("Display {} of {}", cfg.monitor + 1, monitor_count()),
+                    &format!("{} of {}", monitor_label(cfg.monitor), monitor_count()),
                 );
                 kv(ui, "Bitrate", &format!("{} Mbps CBR", cfg.bitrate_mbps));
                 kv(ui, "Replay buffer", &format!("{} s on disk", cfg.keep_segments));
@@ -1869,12 +2176,15 @@ impl StarryApp {
     }
 
     fn draw_clips(&mut self, ui: &mut egui::Ui) {
-        let clips = self.clips.clone();
+        // Take the list so `ensure_thumbnail` can borrow `self` while iterating;
+        // put it back untouched unless a refresh replaced it.
+        let clips = std::mem::take(&mut self.clips);
         let clips_dir = self.cfg.clips_dir.clone();
         let cfg = self.cfg.clone();
         let mut action: Option<ClipAction> = None;
         let mut refresh = false;
         let mut open_dir = false;
+        let mut replaced = false;
         let total_bytes: u64 = clips.iter().map(|c| c.meta.size_bytes).sum();
 
         ui.horizontal(|ui| {
@@ -1983,6 +2293,7 @@ impl StarryApp {
         if refresh {
             self.refresh_clips();
             self.confirm_delete = None;
+            replaced = true;
         }
         if open_dir {
             let dir = PathBuf::from(clips_dir.trim());
@@ -2000,11 +2311,15 @@ impl StarryApp {
                     Ok(()) => {
                         self.notice(NoticeKind::Good, format!("Deleted {}", e.meta.file_name));
                         self.refresh_clips();
+                        replaced = true;
                     }
                     Err(err) => self.notice(NoticeKind::Error, format!("Delete failed: {err}")),
                 }
             }
             None => {}
+        }
+        if !replaced {
+            self.clips = clips;
         }
     }
 
@@ -2033,15 +2348,16 @@ impl StarryApp {
         let mon_count = monitor_count();
         card(ui, |ui| {
             section_title(ui, "Capture");
+            ui.spacing_mut().slider_width = 140.0;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Display").size(13.0).color(MUTED));
                 ui.add_space(6.0);
                 egui::ComboBox::from_id_salt("set_monitor")
-                    .selected_text(format!("Display {}", self.cfg.monitor + 1))
-                    .width(150.0)
+                    .selected_text(monitor_label(self.cfg.monitor))
+                    .width(170.0)
                     .show_ui(ui, |ui| {
                         for i in 0..mon_count {
-                            ui.selectable_value(&mut self.cfg.monitor, i, format!("Display {}", i + 1));
+                            ui.selectable_value(&mut self.cfg.monitor, i, monitor_label(i));
                         }
                     });
                 ui.label(
@@ -2367,12 +2683,14 @@ impl StarryApp {
         let mut finish = false;
         let mut browse = false;
         let mut use_default = false;
+        let mut start_test = false;
         let probe_state = self.probe.lock().unwrap().clone();
         let ff_found = self.ffmpeg.as_ref().map(|p| p.display().to_string());
         let audio_st = audio_text(&self.audio.status());
         let rerun = self.cfg.setup_complete;
         let keep_segments = self.cfg.keep_segments;
         let hk_status = self.hotkey_status.lock().map(|s| s.clone()).unwrap_or_default();
+        let session_warn = session_warning();
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
@@ -2453,47 +2771,59 @@ impl StarryApp {
                                         .show(ui, |ui| {
                                             ui.set_min_width(inner_w);
                                             paint_stepper(ui, inner_w, w.step);
+                                            if let Some(warn) = &session_warn {
+                                                ui.add_space(12.0);
+                                                warning_banner(ui, inner_w, warn);
+                                            }
                                             ui.add_space(20.0);
-                                            ui.allocate_ui_with_layout(
-                                                Vec2::new(inner_w, 0.0),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.set_min_height(334.0);
-                                                    match w.step {
-                                                        0 => wizard_welcome(ui, inner_w, &w),
-                                                        1 => wizard_capture(
-                                                            ui,
-                                                            inner_w,
-                                                            &mut w,
-                                                            &probe_state,
-                                                            &ff_found,
-                                                            &audio_st,
-                                                        ),
-                                                        2 => wizard_clips(
-                                                            ui,
-                                                            inner_w,
-                                                            &mut w,
-                                                            &mut self.chord_capture,
-                                                            &hk_status,
-                                                        ),
-                                                        3 => wizard_folder(
-                                                            ui,
-                                                            inner_w,
-                                                            &mut w,
-                                                            &mut browse,
-                                                            &mut use_default,
-                                                        ),
-                                                        _ => wizard_ready(
-                                                            ui,
-                                                            inner_w,
-                                                            &w,
-                                                            &probe_state,
-                                                            &audio_st,
-                                                            keep_segments,
-                                                        ),
-                                                    }
-                                                },
-                                            );
+                                            let fade = (w.step_at.elapsed().as_secs_f32() / 0.22)
+                                                .clamp(0.0, 1.0);
+                                            let eased = 1.0 - (1.0 - fade).powi(3);
+                                            ui.scope(|ui| {
+                                                ui.multiply_opacity(0.25 + 0.75 * eased);
+                                                ui.add_space((1.0 - eased) * 10.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(inner_w, 0.0),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_min_height(334.0);
+                                                        match w.step {
+                                                            0 => wizard_welcome(ui, inner_w, &w),
+                                                            1 => wizard_capture(
+                                                                ui,
+                                                                inner_w,
+                                                                &mut w,
+                                                                &probe_state,
+                                                                &ff_found,
+                                                                &audio_st,
+                                                                &mut start_test,
+                                                            ),
+                                                            2 => wizard_clips(
+                                                                ui,
+                                                                inner_w,
+                                                                &mut w,
+                                                                &mut self.chord_capture,
+                                                                &hk_status,
+                                                            ),
+                                                            3 => wizard_folder(
+                                                                ui,
+                                                                inner_w,
+                                                                &mut w,
+                                                                &mut browse,
+                                                                &mut use_default,
+                                                            ),
+                                                            _ => wizard_ready(
+                                                                ui,
+                                                                inner_w,
+                                                                &mut w,
+                                                                &probe_state,
+                                                                &audio_st,
+                                                                keep_segments,
+                                                            ),
+                                                        }
+                                                    },
+                                                );
+                                            });
 
                                             if let Some(err) = &w.error {
                                                 ui.add_space(12.0);
@@ -2548,11 +2878,16 @@ impl StarryApp {
                                                             1 | 2 | 3 => "Continue",
                                                             _ => "Start Starry",
                                                         };
+                                                        // Do not let the user leave a step while its
+                                                        // background work is still running.
+                                                        let busy_blocking = (w.step == 1
+                                                            && matches!(w.test, CaptureTestState::Running))
+                                                            || (w.step == 3 && w.folder_busy());
                                                         if button_ex(
                                                             ui,
                                                             label,
                                                             Btn::Primary,
-                                                            true,
+                                                            !busy_blocking,
                                                             178.0,
                                                             44.0,
                                                         )
@@ -2603,13 +2938,23 @@ impl StarryApp {
         if use_default {
             w.clips_dir = default_clips_dir().to_string_lossy().to_string();
         }
+        if start_test {
+            self.start_capture_test(&mut w);
+        }
         if next && w.step < 4 {
-            w.step += 1;
-            w.error = None;
-            self.chord_capture = None;
+            match wizard_step_error(&w, &self.probe, &self.ffmpeg) {
+                Ok(()) => {
+                    w.step += 1;
+                    w.step_at = Instant::now();
+                    w.error = None;
+                    self.chord_capture = None;
+                }
+                Err(e) => w.error = Some(e),
+            }
         }
         if back && w.step > 0 {
             w.step -= 1;
+            w.step_at = Instant::now();
             w.error = None;
             self.chord_capture = None;
         }
@@ -2724,6 +3069,271 @@ fn lighten(c: Color32, add: u8) -> Color32 {
     )
 }
 
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+fn card_shadow() -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 64),
+    }
+}
+
+/// Fills a rounded rect with a smooth linear gradient. Built as a triangle fan
+/// from the centre so the rounded corners stay crisp instead of striping.
+fn paint_gradient_rect(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    radius: CornerRadius,
+    top: Color32,
+    bottom: Color32,
+    vertical: bool,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let max_r = rect.width().min(rect.height()) * 0.5;
+    let rnw = (radius.nw as f32).min(max_r);
+    let rne = (radius.ne as f32).min(max_r);
+    let rse = (radius.se as f32).min(max_r);
+    let rsw = (radius.sw as f32).min(max_r);
+    let color_at = |pt: egui::Pos2| -> Color32 {
+        let t = if vertical {
+            if rect.height() <= 0.0 {
+                0.0
+            } else {
+                (pt.y - rect.top()) / rect.height()
+            }
+        } else if rect.width() <= 0.0 {
+            0.0
+        } else {
+            (pt.x - rect.left()) / rect.width()
+        };
+        mix_color(top, bottom, t)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), color_at(rect.center()));
+    const SEGS: usize = 4;
+    let add_arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32, mesh: &mut egui::Mesh| {
+        for k in 0..=SEGS {
+            let a = a0 + (a1 - a0) * (k as f32 / SEGS as f32);
+            let pt = egui::pos2(cx + a.cos() * r, cy + a.sin() * r);
+            mesh.colored_vertex(pt, color_at(pt));
+        }
+    };
+    let pi = std::f32::consts::PI;
+    add_arc(rect.left() + rnw, rect.top() + rnw, rnw, pi, 1.5 * pi, &mut mesh);
+    add_arc(rect.right() - rne, rect.top() + rne, rne, 1.5 * pi, 2.0 * pi, &mut mesh);
+    add_arc(rect.right() - rse, rect.bottom() - rse, rse, 0.0, 0.5 * pi, &mut mesh);
+    add_arc(rect.left() + rsw, rect.bottom() - rsw, rsw, 0.5 * pi, pi, &mut mesh);
+    let count = mesh.vertices.len() as u32 - 1;
+    for i in 0..count {
+        let next = if i + 1 == count { 1 } else { i + 2 };
+        mesh.add_triangle(0, 1 + i, next);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_quad_gradient(
+    p: &egui::Painter,
+    pts: [egui::Pos2; 4],
+    cols: [Color32; 4],
+) {
+    let mut mesh = egui::Mesh::default();
+    for (pt, col) in pts.iter().zip(cols.iter()) {
+        mesh.colored_vertex(*pt, *col);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_fade_hline(p: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let xm = (x0 + x1) * 0.5;
+    let clear = tint(color, 0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(egui::pos2(x0, y), clear);
+    mesh.colored_vertex(egui::pos2(xm, y), color);
+    mesh.colored_vertex(egui::pos2(x1, y), clear);
+    mesh.colored_vertex(egui::pos2(x0, y + 1.0), clear);
+    mesh.colored_vertex(egui::pos2(xm, y + 1.0), color);
+    mesh.colored_vertex(egui::pos2(x1, y + 1.0), clear);
+    mesh.add_triangle(0, 1, 4);
+    mesh.add_triangle(0, 4, 3);
+    mesh.add_triangle(1, 2, 5);
+    mesh.add_triangle(1, 5, 4);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_vignette(p: &egui::Painter, rect: egui::Rect) {
+    let edge = tint(Color32::from_rgb(2, 4, 11), 108);
+    let clear = tint(Color32::from_rgb(2, 4, 11), 0);
+    let dh = (rect.height() * 0.26).clamp(24.0, 180.0);
+    let dw = (rect.width() * 0.10).clamp(20.0, 150.0);
+    let l = rect.left();
+    let r = rect.right();
+    let t = rect.top();
+    let b = rect.bottom();
+    // Top and bottom
+    paint_quad_gradient(
+        p,
+        [egui::pos2(l, t), egui::pos2(r, t), egui::pos2(r, t + dh), egui::pos2(l, t + dh)],
+        [edge, edge, clear, clear],
+    );
+    paint_quad_gradient(
+        p,
+        [egui::pos2(l, b - dh), egui::pos2(r, b - dh), egui::pos2(r, b), egui::pos2(l, b)],
+        [clear, clear, edge, edge],
+    );
+    // Sides
+    paint_quad_gradient(
+        p,
+        [egui::pos2(l, t), egui::pos2(l + dw, t), egui::pos2(l + dw, b), egui::pos2(l, b)],
+        [edge, clear, clear, edge],
+    );
+    paint_quad_gradient(
+        p,
+        [egui::pos2(r - dw, t), egui::pos2(r, t), egui::pos2(r, b), egui::pos2(r - dw, b)],
+        [clear, edge, edge, clear],
+    );
+}
+
+fn paint_image(p: &egui::Painter, rect: egui::Rect, tex: &TextureHandle, radius: CornerRadius) {
+    let shape = egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(
+        tex.id(),
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+    );
+    p.add(shape);
+}
+
+fn warning_banner(ui: &mut egui::Ui, width: f32, text: &str) {
+    Frame::new()
+        .fill(Color32::from_rgb(48, 36, 14))
+        .stroke(Stroke::new(1.0_f32, tint(AMBER, 150)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 30.0).max(80.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, AMBER);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .size(12.0)
+                            .color(Color32::from_rgb(255, 238, 198)),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+}
+
+/// Creates the folder if needed, writes and removes a probe file, and counts
+/// existing MP4s so the wizard can say what the folder already holds.
+fn check_folder(path: &Path) -> Result<String, String> {
+    if path.as_os_str().is_empty() {
+        return Err("Choose a clips folder.".into());
+    }
+    fs::create_dir_all(path).map_err(|e| format!("Cannot create folder: {e}"))?;
+    let probe = path.join(format!(".starry_write_test_{}", std::process::id()));
+    fs::write(&probe, b"starry").map_err(|e| format!("Folder is not writable: {e}"))?;
+    let _ = fs::remove_file(&probe);
+    let count = fs::read_dir(path)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .map(|x| x.eq_ignore_ascii_case("mp4"))
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    Ok(if count > 0 {
+        format!(
+            "Writable · {count} existing clip{}",
+            if count == 1 { "" } else { "s" }
+        )
+    } else {
+        "Writable · ready for clips".to_string()
+    })
+}
+
+/// Gates each wizard step against its own background checks so Continue cannot
+/// skip past a missing encoder, bad hotkeys, or an unwritable folder.
+fn wizard_step_error(
+    w: &Wizard,
+    probe: &Arc<Mutex<ProbeState>>,
+    ffmpeg: &Option<PathBuf>,
+) -> Result<(), String> {
+    match w.step {
+        1 => {
+            if ffmpeg.is_none() {
+                return Err(format!(
+                    "FFmpeg was not found. Place {} beside Starry or pick it in Settings, then reopen the wizard.",
+                    platform::FFMPEG_EXE
+                ));
+            }
+            match &*probe.lock().unwrap() {
+                ProbeState::Done(_) => Ok(()),
+                ProbeState::Pending => {
+                    Err("Still detecting a working encoder — one moment.".into())
+                }
+                ProbeState::Failed(e) => Err(format!("No working H.264 encoder: {e}")),
+            }
+        }
+        2 => {
+            for (i, slot) in w.clips.iter().enumerate() {
+                if slot.hotkey.trim().is_empty() {
+                    continue;
+                }
+                validate_chord(&slot.hotkey)
+                    .map_err(|e| format!("Clip {} hotkey: {e}", i + 1))?;
+            }
+            if !w.long_hotkey.trim().is_empty() {
+                validate_chord(&w.long_hotkey)
+                    .map_err(|e| format!("Long recording hotkey: {e}"))?;
+            }
+            let mut probe_cfg = Config::default();
+            probe_cfg.clips = w.clips.clone();
+            probe_cfg.long_hotkey = w.long_hotkey.clone();
+            if let Some(dup) = probe_cfg.duplicate_hotkey() {
+                return Err(format!("{dup} is assigned to more than one action."));
+            }
+            Ok(())
+        }
+        3 => {
+            if w.clips_dir.trim().is_empty() {
+                return Err("Choose a clips folder.".into());
+            }
+            validate_filename_format(&w.filename_format)?;
+            match &w.folder {
+                FolderState::Ok(_) => Ok(()),
+                FolderState::Err(e) => Err(e.clone()),
+                FolderState::Checking => {
+                    Err("Still checking the clips folder — one moment.".into())
+                }
+                FolderState::Idle => {
+                    if w.folder_due.is_some() {
+                        Err("Checking the clips folder — one moment.".into())
+                    } else {
+                        Err("Choose a clips folder.".into())
+                    }
+                }
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let w = ui.available_width();
     Frame::new()
@@ -2731,6 +3341,7 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::same(18))
+        .shadow(card_shadow())
         .show(ui, |ui| {
             ui.set_min_width((w - 38.0).max(80.0));
             add(ui);
@@ -2741,7 +3352,7 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), egui::Sense::hover());
-        ui.painter().rect_filled(r, CornerRadius::same(2), ACCENT);
+        paint_gradient_rect(ui.painter(), r, CornerRadius::same(2), ACCENT, VIOLET, true);
         ui.label(label_semibold(11.0, MUTED, &text.to_uppercase()));
     });
     ui.add_space(10.0);
@@ -2882,7 +3493,18 @@ fn chip(ui: &mut egui::Ui, tone: Color32, text: impl Into<String>, pulse: bool, 
         .x;
     let w = w_text + 36.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 27.0), egui::Sense::hover());
-    let p = ui.painter_at(rect);
+    let p = ui.painter_at(rect.expand(14.0));
+    if pulse {
+        let t = ui.input(|i| i.time) as f32;
+        let breath = 0.5 + 0.5 * (t * 4.6).sin();
+        paint_glow(
+            &p,
+            rect.center(),
+            rect.height() * 0.95,
+            tone,
+            34.0 + 26.0 * breath,
+        );
+    }
     p.rect_filled(rect, CornerRadius::same(14), tint(tone, if warn { 32 } else { 20 }));
     p.rect_stroke(
         rect,
@@ -2942,24 +3564,29 @@ fn button_ex(
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
 
-    let mut glow: Option<Color32> = None;
-    let (fill, border, txt) = match kind {
+    let mut glow: Option<(Color32, u8)> = None;
+    // (top fill, bottom fill, border, label)
+    let (fill_top, fill_bot, border, txt) = match kind {
         Btn::Primary => {
             if !enabled {
-                (Color32::from_rgb(22, 30, 55), BORDER_SOFT, DIM)
+                let c = Color32::from_rgb(22, 30, 55);
+                (c, c, BORDER_SOFT, DIM)
             } else if pressed {
-                (Color32::from_rgb(52, 84, 208), ACCENT_DIM, Color32::WHITE)
+                let c = Color32::from_rgb(52, 84, 208);
+                (c, c, ACCENT_DIM, Color32::WHITE)
             } else if hovered {
-                glow = Some(tint(ACCENT, 80));
+                glow = Some((ACCENT, 80));
                 (
-                    Color32::from_rgb(98, 136, 255),
+                    Color32::from_rgb(108, 148, 255),
+                    Color32::from_rgb(78, 116, 246),
                     Color32::from_rgb(176, 196, 255),
                     Color32::WHITE,
                 )
             } else {
-                glow = Some(tint(ACCENT, 44));
+                glow = Some((ACCENT, 44));
                 (
-                    Color32::from_rgb(78, 114, 242),
+                    Color32::from_rgb(92, 130, 255),
+                    Color32::from_rgb(64, 100, 232),
                     Color32::from_rgb(142, 168, 255),
                     Color32::WHITE,
                 )
@@ -2967,35 +3594,41 @@ fn button_ex(
         }
         Btn::Ghost => {
             if !enabled {
-                (CARD, BORDER_SOFT, DIM)
+                (CARD, CARD, BORDER_SOFT, DIM)
             } else if pressed {
-                (Color32::from_rgb(24, 36, 70), ACCENT, TEXT)
+                let c = Color32::from_rgb(24, 36, 70);
+                (c, c, ACCENT, TEXT)
             } else if hovered {
                 (
-                    Color32::from_rgb(30, 43, 82),
+                    Color32::from_rgb(34, 48, 90),
+                    Color32::from_rgb(27, 39, 76),
                     Color32::from_rgb(78, 104, 178),
                     Color32::WHITE,
                 )
             } else {
-                (CARD_HI, BORDER, TEXT)
+                (CARD_HI, CARD_HI, BORDER, TEXT)
             }
         }
         Btn::Danger => {
             if !enabled {
-                (Color32::from_rgb(40, 24, 37), BORDER_SOFT, DIM)
+                let c = Color32::from_rgb(40, 24, 37);
+                (c, c, BORDER_SOFT, DIM)
             } else if pressed {
-                (Color32::from_rgb(122, 36, 52), RED, Color32::WHITE)
+                let c = Color32::from_rgb(122, 36, 52);
+                (c, c, RED, Color32::WHITE)
             } else if hovered {
-                glow = Some(tint(RED, 68));
+                glow = Some((RED, 68));
                 (
-                    Color32::from_rgb(188, 62, 82),
+                    Color32::from_rgb(200, 68, 90),
+                    Color32::from_rgb(168, 48, 68),
                     Color32::from_rgb(255, 172, 180),
                     Color32::WHITE,
                 )
             } else {
-                glow = Some(tint(RED, 36));
+                glow = Some((RED, 36));
                 (
-                    Color32::from_rgb(156, 46, 64),
+                    Color32::from_rgb(166, 52, 72),
+                    Color32::from_rgb(136, 38, 56),
                     tint(RED, 222),
                     Color32::WHITE,
                 )
@@ -3003,20 +3636,24 @@ fn button_ex(
         }
         Btn::Violet => {
             if !enabled {
-                (Color32::from_rgb(28, 26, 53), BORDER_SOFT, DIM)
+                let c = Color32::from_rgb(28, 26, 53);
+                (c, c, BORDER_SOFT, DIM)
             } else if pressed {
-                (Color32::from_rgb(78, 58, 178), VIOLET, Color32::WHITE)
+                let c = Color32::from_rgb(78, 58, 178);
+                (c, c, VIOLET, Color32::WHITE)
             } else if hovered {
-                glow = Some(tint(VIOLET, 66));
+                glow = Some((VIOLET, 66));
                 (
-                    Color32::from_rgb(118, 92, 238),
+                    Color32::from_rgb(128, 102, 246),
+                    Color32::from_rgb(102, 78, 226),
                     Color32::from_rgb(208, 192, 255),
                     Color32::WHITE,
                 )
             } else {
-                glow = Some(tint(VIOLET, 38));
+                glow = Some((VIOLET, 38));
                 (
-                    Color32::from_rgb(98, 74, 214),
+                    Color32::from_rgb(108, 84, 230),
+                    Color32::from_rgb(84, 62, 204),
                     tint(VIOLET, 222),
                     Color32::WHITE,
                 )
@@ -3024,17 +3661,33 @@ fn button_ex(
         }
         Btn::Subtle => {
             if !enabled {
-                (Color32::TRANSPARENT, Color32::TRANSPARENT, DIM)
+                (
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    DIM,
+                )
             } else if pressed {
-                (tint(ACCENT, 40), Color32::TRANSPARENT, Color32::WHITE)
+                (
+                    tint(ACCENT, 40),
+                    tint(ACCENT, 40),
+                    Color32::TRANSPARENT,
+                    Color32::WHITE,
+                )
             } else if hovered {
                 (
                     tint(ACCENT, 24),
+                    tint(ACCENT, 16),
                     Color32::TRANSPARENT,
                     Color32::from_rgb(196, 210, 255),
                 )
             } else {
-                (Color32::TRANSPARENT, Color32::TRANSPARENT, ACCENT)
+                (
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    ACCENT,
+                )
             }
         }
     };
@@ -3043,17 +3696,24 @@ fn button_ex(
     let p = ui.painter_at(rect.expand(10.0));
     if kind == Btn::Subtle {
         if hovered || pressed {
-            p.rect_filled(rect, radius, fill);
+            paint_gradient_rect(&p, rect, radius, fill_top, fill_bot, true);
         }
     } else {
-        if let Some(g) = glow {
-            p.rect_filled(
-                rect.translate(Vec2::new(0.0, 2.5)).expand(1.0),
-                CornerRadius::same(radius.nw + 1),
-                g,
-            );
+        if let Some((gc, ga)) = glow {
+            // Three stacked rounded layers fake a soft glow without a texture.
+            for (grow, frac) in [(6.0_f32, 0.30_f32), (4.0, 0.50), (2.0, 0.80)] {
+                p.rect_filled(
+                    rect.translate(Vec2::new(0.0, 2.5)).expand(grow),
+                    CornerRadius::same(radius.nw + grow as u8),
+                    tint(gc, (ga as f32 * frac) as u8),
+                );
+            }
         }
-        p.rect_filled(rect, radius, fill);
+        if fill_top == fill_bot {
+            p.rect_filled(rect, radius, fill_top);
+        } else {
+            paint_gradient_rect(&p, rect, radius, fill_top, fill_bot, true);
+        }
         p.rect_stroke(
             rect,
             radius,
@@ -3138,6 +3798,11 @@ fn clip_tile(
     } else {
         Color32::from_rgb(19, 27, 52)
     };
+    p.rect_filled(
+        rect.translate(Vec2::new(0.0, 6.0)).expand(1.0),
+        radius,
+        Color32::from_rgba_unmultiplied(0, 0, 0, if ready { 80 } else { 44 }),
+    );
     if ready && hovered {
         p.rect_filled(
             rect.translate(Vec2::new(0.0, 3.0)).expand(1.0),
@@ -3145,7 +3810,13 @@ fn clip_tile(
             tint(fill, 120),
         );
     }
-    p.rect_filled(rect, radius, base);
+    if ready && !pressed {
+        let top = lighten(base, 16);
+        let bottom = mix_color(base, Color32::from_rgb(6, 10, 24), 0.26);
+        paint_gradient_rect(&p, rect, radius, top, bottom, true);
+    } else {
+        p.rect_filled(rect, radius, base);
+    }
     let border = if !ready {
         BORDER
     } else if hovered {
@@ -3282,15 +3953,15 @@ fn clip_tile(
     if frac > 0.01 {
         let fw = (track.width() * frac).max(4.0);
         let fr = egui::Rect::from_min_size(track.left_top(), Vec2::new(fw, track.height()));
-        p.rect_filled(
-            fr,
-            CornerRadius::same(2),
-            if ready {
-                Color32::from_rgb(126, 236, 194)
-            } else {
-                ACCENT
-            },
-        );
+        let (a, b) = if ready {
+            (
+                Color32::from_rgb(110, 232, 214),
+                Color32::from_rgb(150, 246, 180),
+            )
+        } else {
+            (ACCENT, VIOLET)
+        };
+        paint_gradient_rect(&p, fr, CornerRadius::same(2), a, b, false);
     }
     resp.clicked()
 }
@@ -3304,21 +3975,26 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
         *on = !*on;
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let bg = if *on {
-        ACCENT
-    } else {
-        Color32::from_rgb(40, 52, 86)
-    };
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(12), bg);
+    let top = mix_color(Color32::from_rgb(46, 60, 98), ACCENT, t);
+    let bottom = mix_color(Color32::from_rgb(32, 42, 74), ACCENT_DIM, t);
+    let p = ui.painter_at(rect.expand(8.0));
+    if t > 0.02 {
+        paint_glow(&p, rect.center(), 22.0, ACCENT, 38.0 * t);
+    }
+    paint_gradient_rect(&p, rect, CornerRadius::same(12), top, bottom, true);
     p.rect_stroke(
         rect,
         CornerRadius::same(12),
-        Stroke::new(1.0_f32, if *on { tint(ACCENT, 220) } else { BORDER }),
+        Stroke::new(
+            1.0_f32,
+            mix_color(BORDER, Color32::from_rgb(166, 190, 255), t),
+        ),
         egui::StrokeKind::Inside,
     );
     let cx = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
-    p.circle_filled(egui::pos2(cx, rect.center().y), 8.5, Color32::WHITE);
+    let knob = egui::pos2(cx, rect.center().y);
+    p.circle_filled(knob + Vec2::new(0.0, 1.2), 8.5, tint(Color32::BLACK, 70));
+    p.circle_filled(knob, 8.5, Color32::WHITE);
     changed
 }
 
@@ -3519,21 +4195,29 @@ fn nav_item(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered();
-    let p = ui.painter_at(rect.expand(8.0));
+    let p = ui.painter_at(rect.expand(18.0));
     let radius = CornerRadius::same(11);
     if selected {
-        p.rect_filled(rect, radius, Color32::from_rgb(26, 42, 88));
+        paint_gradient_rect(
+            &p,
+            rect,
+            radius,
+            Color32::from_rgb(34, 54, 112),
+            Color32::from_rgb(22, 34, 74),
+            true,
+        );
         p.rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0_f32, Color32::from_rgb(62, 86, 160)),
+            Stroke::new(1.0_f32, Color32::from_rgb(72, 98, 178)),
             egui::StrokeKind::Inside,
         );
         let bar = egui::Rect::from_min_size(
             egui::pos2(rect.left(), rect.center().y - 11.0),
             Vec2::new(3.0, 22.0),
         );
-        p.rect_filled(bar, CornerRadius::same(2), ACCENT);
+        paint_glow(&p, bar.center(), 16.0, ACCENT, 70.0);
+        paint_gradient_rect(&p, bar, CornerRadius::same(2), ACCENT, VIOLET, true);
     } else if hovered {
         p.rect_filled(rect, radius, Color32::from_rgb(19, 29, 56));
     }
@@ -3645,12 +4329,15 @@ fn draw_nav_icon(p: &egui::Painter, c: egui::Pos2, kind: NavKind, col: Color32) 
 // ------------------------------------------------------------------ decoration
 
 fn paint_logo_badge(p: &egui::Painter, rect: egui::Rect) {
-    p.rect_filled(
-        rect.expand(2.5),
-        CornerRadius::same(14),
-        tint(ACCENT, 46),
+    paint_glow(p, rect.center(), rect.width() * 1.25, ACCENT, 40.0);
+    paint_gradient_rect(
+        p,
+        rect,
+        CornerRadius::same(12),
+        Color32::from_rgb(116, 150, 255),
+        Color32::from_rgb(108, 86, 236),
+        true,
     );
-    p.rect_filled(rect, CornerRadius::same(12), Color32::from_rgb(80, 116, 250));
     p.rect_stroke(
         rect,
         CornerRadius::same(12),
@@ -3711,6 +4398,42 @@ fn paint_glow(
     p.add(egui::Shape::mesh(mesh));
 }
 
+struct Star {
+    x: f32,
+    y: f32,
+    r: f32,
+    base: f32,
+    phase: f32,
+    speed: f32,
+    warm: bool,
+}
+
+/// Star field generated once. Positions are fractions of the panel so the
+/// field stretches with the window instead of reseeding every frame.
+fn stars() -> &'static Vec<Star> {
+    static STARS: OnceLock<Vec<Star>> = OnceLock::new();
+    STARS.get_or_init(|| {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32) / ((1u64 << 31) as f32)
+        };
+        (0..130)
+            .map(|i| Star {
+                x: next(),
+                y: next(),
+                r: 0.55 + next() * 1.35,
+                base: 18.0 + next() * 52.0,
+                phase: next() * std::f32::consts::TAU,
+                speed: 0.5 + next() * 1.3,
+                warm: (i % 7) == 0,
+            })
+            .collect()
+    })
+}
+
 fn paint_background(ui: &egui::Ui) {
     let rect = ui.max_rect();
     let p = ui.painter();
@@ -3749,29 +4472,18 @@ fn paint_background(ui: &egui::Ui) {
     );
 
     let t = ui.input(|i| i.time) as f32;
-    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut next = || {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((seed >> 33) as f32) / ((1u64 << 31) as f32)
-    };
-    for i in 0..130 {
-        let x = rect.left() + next() * w;
-        let y = rect.top() + next() * h;
-        let r = 0.55 + next() * 1.35;
-        let base = 18.0 + next() * 52.0;
-        let phase = next() * std::f32::consts::TAU;
-        let speed = 0.5 + next() * 1.3;
-        let twinkle = 0.62 + 0.38 * (t * speed + phase).sin();
-        let warm = (i % 7) == 0;
-        let col = if warm {
+    for s in stars() {
+        let x = rect.left() + s.x * w;
+        let y = rect.top() + s.y * h;
+        let twinkle = 0.62 + 0.38 * (t * s.speed + s.phase).sin();
+        let col = if s.warm {
             Color32::from_rgb(255, 226, 196)
         } else {
             Color32::from_rgb(196, 214, 255)
         };
-        p.circle_filled(egui::pos2(x, y), r, tint(col, (base * twinkle) as u8));
+        p.circle_filled(egui::pos2(x, y), s.r, tint(col, (s.base * twinkle) as u8));
     }
+    paint_vignette(p, rect);
 }
 
 fn draw_sparkle(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32) {
@@ -3793,7 +4505,7 @@ fn paint_stepper(ui: &mut egui::Ui, width: f32, step: usize) {
     let labels = ["Welcome", "Capture", "Clips", "Folder", "Ready"];
     let n = labels.len();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), egui::Sense::hover());
-    let p = ui.painter_at(rect);
+    let p = ui.painter_at(rect.expand(18.0));
     let col_w = width / n as f32;
     let cy = rect.top() + 15.0;
     let r = 14.0;
@@ -3821,7 +4533,7 @@ fn paint_stepper(ui: &mut egui::Ui, width: f32, step: usize) {
         let active = i == step;
         let done = i < step;
         if active {
-            p.circle_filled(c, r + 5.0, tint(ACCENT, 42));
+            paint_glow(&p, c, r + 15.0, ACCENT, 60.0);
             p.circle_filled(c, r, ACCENT);
             p.circle_stroke(c, r, Stroke::new(1.2_f32, Color32::from_rgb(206, 220, 255)));
         } else if done {
@@ -4005,6 +4717,7 @@ fn wizard_capture(
     probe_state: &ProbeState,
     ff_found: &Option<String>,
     audio_st: &(String, Color32),
+    start_test: &mut bool,
 ) {
     ui.label(label_semibold(22.0, TEXT, "Capture & audio"));
     ui.add_space(6.0);
@@ -4023,11 +4736,11 @@ fn wizard_capture(
         ui.label(label_semibold(12.5, MUTED, "Display"));
         ui.add_space(4.0);
         egui::ComboBox::from_id_salt("wiz_monitor")
-            .selected_text(format!("Display {}", w.monitor + 1))
-            .width(170.0)
+            .selected_text(monitor_label(w.monitor))
+            .width(190.0)
             .show_ui(ui, |ui| {
                 for i in 0..monitor_count() {
-                    ui.selectable_value(&mut w.monitor, i, format!("Display {}", i + 1));
+                    ui.selectable_value(&mut w.monitor, i, monitor_label(i));
                 }
             });
         ui.label(
@@ -4060,7 +4773,147 @@ fn wizard_capture(
             status_row(ui, "FFmpeg", &ff_line, ff_col);
             status_row(ui, "Desktop audio", &audio_st.0, audio_st.1);
         });
+
+    // Live capture test: a real 1.6 s encode through this display and encoder,
+    // with one decoded frame pulled back as visual proof.
     ui.add_space(14.0);
+    let can_test = ff_found.is_some() && matches!(probe_state, ProbeState::Done(_));
+    let running = matches!(w.test, CaptureTestState::Running);
+    let done = matches!(w.test, CaptureTestState::Done(_));
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width((inner_w - 34.0).max(100.0));
+            let content_w = (inner_w - 34.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(label_semibold(12.5, TEXT, "Capture test"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Records a 1.6 s test clip from the selected display and shows a frame from the file.",
+                            )
+                            .size(11.5)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if done { "Test again" } else { "Test capture" };
+                    if button_ex(ui, label, Btn::Violet, can_test && !running, 112.0, 34.0)
+                        .clicked()
+                    {
+                        *start_test = true;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            match &w.test {
+                CaptureTestState::Idle => {
+                    let hint = if can_test {
+                        "Not run yet — run the test to confirm capture works before starting Starry."
+                    } else if ff_found.is_none() {
+                        "Capture test needs FFmpeg. Fix that above, then reopen the wizard."
+                    } else {
+                        "Waiting for the encoder probe to finish…"
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(hint).size(11.8).color(DIM)).wrap(),
+                    );
+                }
+                CaptureTestState::Running => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+                        ui.label(
+                            RichText::new("Recording a 1.6 s test clip…").size(12.0).color(TEXT),
+                        );
+                    });
+                }
+                CaptureTestState::Failed(e) => {
+                    Frame::new()
+                        .fill(Color32::from_rgb(46, 22, 35))
+                        .stroke(Stroke::new(1.0_f32, tint(RED, 130)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_min_width((content_w - 26.0).max(80.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Capture test failed: {e}"))
+                                        .size(12.0)
+                                        .color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+                CaptureTestState::Done(t) => {
+                    let pw = 288.0_f32.min(content_w);
+                    let ph = (pw * 9.0 / 16.0).round();
+                    let (r, _) =
+                        ui.allocate_exact_size(Vec2::new(pw, ph), egui::Sense::hover());
+                    let p = ui.painter_at(r.expand(8.0));
+                    p.rect_filled(
+                        r.translate(Vec2::new(0.0, 5.0)).expand(1.0),
+                        CornerRadius::same(13),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+                    );
+                    if let Some(tex) = &w.test_tex {
+                        paint_image(&p, r, tex, CornerRadius::same(12));
+                    } else {
+                        p.rect_filled(r, CornerRadius::same(12), BG);
+                    }
+                    p.rect_stroke(
+                        r,
+                        CornerRadius::same(12),
+                        Stroke::new(1.5_f32, tint(GREEN, 190)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let badge = egui::Rect::from_min_size(
+                        r.left_top() + Vec2::new(10.0, 10.0),
+                        Vec2::new(72.0, 20.0),
+                    );
+                    p.rect_filled(
+                        badge,
+                        CornerRadius::same(7),
+                        Color32::from_rgba_unmultiplied(6, 12, 28, 200),
+                    );
+                    p.text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        "TEST CLIP",
+                        FontId::new(9.5, semibold_family()),
+                        lighten(GREEN, 110),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, GREEN);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Test clip encoded · recorded 1.6 s · {} ms · {} · {}",
+                                    t.elapsed_ms,
+                                    format_size(t.bytes),
+                                    t.encoder
+                                ))
+                                .size(12.0)
+                                .color(TEXT),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+            }
+        });
+
+    ui.add_space(12.0);
     ui.add(
         egui::Label::new(
             RichText::new(
@@ -4152,6 +5005,54 @@ fn wizard_folder(
     ui.add_space(4.0);
     if button_ex(ui, "Use the default folder", Btn::Subtle, true, 0.0, 26.0).clicked() {
         *use_default = true;
+    }
+    ui.add_space(6.0);
+    if w.folder_due.is_some() || matches!(w.folder, FolderState::Checking) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+            ui.label(
+                RichText::new("Checking folder is writable…")
+                    .size(11.8)
+                    .color(MUTED),
+            );
+        });
+    } else {
+        match &w.folder {
+            FolderState::Ok(msg) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.0, GREEN);
+                    ui.add(
+                        egui::Label::new(RichText::new(msg).size(11.8).color(GREEN)).wrap(),
+                    );
+                });
+            }
+            FolderState::Err(e) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.0, RED);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Cannot use this folder: {e}"))
+                                .size(11.8)
+                                .color(RED),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+            FolderState::Idle => {
+                ui.label(
+                    RichText::new("The folder is created if needed and checked for write access.")
+                        .size(11.5)
+                        .color(DIM),
+                );
+            }
+            FolderState::Checking => {}
+        }
     }
     ui.add_space(8.0);
     let fmt_check = validate_filename_format(&w.filename_format);
@@ -4545,7 +5446,7 @@ fn clip_keys_editor(
 fn wizard_ready(
     ui: &mut egui::Ui,
     inner_w: f32,
-    w: &Wizard,
+    w: &mut Wizard,
     probe_state: &ProbeState,
     audio_st: &(String, Color32),
     keep_segments: usize,
@@ -4592,7 +5493,7 @@ fn wizard_ready(
             ui,
             cell_w,
             "DISPLAY",
-            &format!("Display {} of {}", w.monitor + 1, monitor_count()),
+            &format!("{} of {}", monitor_label(w.monitor), monitor_count()),
             ACCENT,
             false,
         );
@@ -4636,6 +5537,33 @@ fn wizard_ready(
     );
     ui.add_space(gap);
     summary_tile(ui, inner_w, "HOTKEYS", &hk_line, VIOLET, true);
+    ui.add_space(gap);
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width((inner_w - 30.0).max(100.0));
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(label_semibold(12.5, TEXT, "Start Starry when I sign in"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Keeps the replay buffer ready from the moment you reach the desktop.",
+                            )
+                            .size(11.5)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    toggle(ui, &mut w.start_with_login);
+                });
+            });
+        });
     ui.add_space(12.0);
     Frame::new()
         .fill(Color32::from_rgb(25, 31, 57))

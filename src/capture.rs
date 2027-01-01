@@ -123,6 +123,124 @@ pub fn spawn_probe(ffmpeg: Option<PathBuf>) -> Arc<Mutex<ProbeState>> {
     state
 }
 
+/// Result of the wizard's live capture test: a real short encode through the
+/// chosen monitor and encoder, plus one decoded frame for the preview.
+#[derive(Clone, Debug)]
+pub struct CaptureTest {
+    pub preview_rgba: Vec<u8>,
+    pub preview_w: u32,
+    pub preview_h: u32,
+    pub elapsed_ms: u64,
+    pub bytes: u64,
+    pub encoder: String,
+}
+
+/// Preview frame size for the wizard's capture test.
+pub const TEST_PREVIEW_W: u32 = 480;
+pub const TEST_PREVIEW_H: u32 = 270;
+/// Wall-clock length of the test encode.
+const TEST_SECS: f64 = 1.6;
+/// Hard ceiling for the whole test encode before ffmpeg is killed.
+const TEST_TIMEOUT: Duration = Duration::from_secs(9);
+
+/// Record a short clip through the real capture pipeline (monitor grab +
+/// encoder + MP4 mux, no audio) and decode one frame from it. Blocks for a
+/// couple of seconds, so callers run it on a worker thread. Temp files live
+/// under `temp_root/captest` and are removed before returning.
+pub fn test_capture(
+    ffmpeg: &Path,
+    encoder: &str,
+    monitor: u32,
+    bitrate_mbps: u32,
+    temp_root: &Path,
+) -> Result<CaptureTest, String> {
+    let dir = temp_root.join("captest");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("create test folder: {e}"))?;
+    let out = dir.join("test.mp4");
+    let log_path = dir.join("test.log");
+    let result = (|| -> Result<CaptureTest, String> {
+        let log = File::create(&log_path).map_err(|e| format!("create test log: {e}"))?;
+        let mut cmd = Command::new(ffmpeg);
+        platform::hide_console(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log));
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        for a in platform::capture_input_args(monitor, encoder) {
+            cmd.arg(a);
+        }
+        cmd.arg("-an");
+        for a in encoder_args(encoder, bitrate_mbps) {
+            cmd.arg(a);
+        }
+        cmd.args(["-t", &format!("{TEST_SECS}")]);
+        cmd.arg(&out);
+
+        let started = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to launch ffmpeg: {e}"))?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    if started.elapsed() >= TEST_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!(
+                            "capture test timed out after {} s",
+                            TEST_TIMEOUT.as_secs()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("wait for ffmpeg: {e}"));
+                }
+            }
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let status = status?;
+        if !status.success() {
+            let tail = read_log_tail(&log_path, 4);
+            let code = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".into());
+            return Err(format!("ffmpeg exited with code {code}: {tail}"));
+        }
+        let bytes = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        if bytes == 0 {
+            let tail = read_log_tail(&log_path, 4);
+            return Err(format!("ffmpeg wrote an empty file: {tail}"));
+        }
+        let seek = (TEST_SECS * 0.35).min(0.5);
+        let preview_rgba = crate::clips::thumbnail_rgba(
+            ffmpeg,
+            &out,
+            TEST_PREVIEW_W,
+            TEST_PREVIEW_H,
+            seek,
+        )
+        .ok_or_else(|| "the test clip recorded, but its preview frame could not be decoded".to_string())?;
+        Ok(CaptureTest {
+            preview_rgba,
+            preview_w: TEST_PREVIEW_W,
+            preview_h: TEST_PREVIEW_H,
+            elapsed_ms,
+            bytes,
+            encoder: encoder.to_string(),
+        })
+    })();
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(&log_path);
+    let _ = fs::remove_dir(&dir);
+    result
+}
+
 #[allow(dead_code)]
 pub fn ffprobe_path(ffmpeg: &Path) -> Option<PathBuf> {
     let dir = ffmpeg.parent()?;
@@ -184,9 +302,15 @@ pub struct Capture {
     pub error: Option<String>,
     pub exit_code: Option<i32>,
     next_idx: u64,
+    /// Last time `segment_index.csv` was read; reads are throttled so the UI
+    /// tick doesn't hit the filesystem every frame while idle.
+    last_csv: Option<Instant>,
     #[allow(dead_code)]
     pub started_at: Instant,
 }
+
+/// How often `Capture::poll` re-reads the segment list written by ffmpeg.
+const CSV_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
 impl Capture {
     pub fn start(
@@ -265,6 +389,7 @@ impl Capture {
             error: None,
             exit_code: None,
             next_idx: 0,
+            last_csv: None,
             started_at: Instant::now(),
         };
 
@@ -295,32 +420,43 @@ impl Capture {
     }
 
     pub fn poll(&mut self) {
-        if let Ok(content) = fs::read_to_string(&self.index_path) {
-            for line in content.lines() {
-                let parts: Vec<&str> = line.split(',').collect();
-                if parts.len() != 3 {
-                    continue;
+        // The segment list only advances once a second; reading it every
+        // frame was pure syscall noise. Child liveness is still checked on
+        // every call.
+        let now = Instant::now();
+        let csv_due = self
+            .last_csv
+            .map(|t| now.duration_since(t) >= CSV_POLL_INTERVAL)
+            .unwrap_or(true);
+        if csv_due {
+            self.last_csv = Some(now);
+            if let Ok(content) = fs::read_to_string(&self.index_path) {
+                for line in content.lines() {
+                    let parts: Vec<&str> = line.split(',').collect();
+                    if parts.len() != 3 {
+                        continue;
+                    }
+                    let name = parts[0].trim();
+                    let (Ok(start), Ok(end)) = (
+                        parts[1].trim().parse::<f64>(),
+                        parts[2].trim().parse::<f64>(),
+                    ) else {
+                        continue;
+                    };
+                    let Some(idx) = segment_idx(name) else {
+                        continue;
+                    };
+                    if idx < self.next_idx {
+                        continue;
+                    }
+                    self.next_idx = idx + 1;
+                    self.segments.push(Segment {
+                        name: name.to_string(),
+                        path: self.dir.join(name),
+                        start,
+                        end,
+                    });
                 }
-                let name = parts[0].trim();
-                let (Ok(start), Ok(end)) = (
-                    parts[1].trim().parse::<f64>(),
-                    parts[2].trim().parse::<f64>(),
-                ) else {
-                    continue;
-                };
-                let Some(idx) = segment_idx(name) else {
-                    continue;
-                };
-                if idx < self.next_idx {
-                    continue;
-                }
-                self.next_idx = idx + 1;
-                self.segments.push(Segment {
-                    name: name.to_string(),
-                    path: self.dir.join(name),
-                    start,
-                    end,
-                });
             }
         }
 

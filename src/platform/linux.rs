@@ -1,15 +1,17 @@
 //! Linux backend: X11 / XWayland global hotkeys via XGrabKey, /proc process
-//! metrics, xprop game labels, xdg-open shell helpers, XDG autostart and
-//! system font discovery. Capture uses FFmpeg's x11grab and audio comes from
-//! the PulseAudio/PipeWire monitor (see `audio.rs`).
+//! metrics, Xlib game labels, xrandr monitor discovery, xdg-open shell
+//! helpers, XDG autostart and system font discovery. Capture uses FFmpeg's
+//! x11grab and audio comes from the PulseAudio/PipeWire monitor (see
+//! `audio.rs`).
 
-use std::ffi::{c_void, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_int, c_uint};
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,7 +19,7 @@ use x11_dl::xlib::{self, Xlib};
 
 use super::{
     parse_chord, Chord, Hotkey, HotkeyCmd, HotkeyState, HotkeyStatus, TrayEvent, TrayHandle,
-    TrayInfo,
+    TrayInfo, WakeFn,
 };
 
 pub const FFMPEG_EXE: &str = "ffmpeg";
@@ -53,6 +55,7 @@ type XErrHandler = unsafe extern "C" fn(*mut xlib::Display, *mut xlib::XErrorEve
 
 static LAST_X_ERROR: AtomicU32 = AtomicU32::new(0);
 static PREV_X_ERROR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static X_ERR_INSTALLED: Once = Once::new();
 
 unsafe extern "C" fn on_x_error(dpy: *mut xlib::Display, ev: *mut xlib::XErrorEvent) -> c_int {
     if !ev.is_null() {
@@ -64,6 +67,21 @@ unsafe extern "C" fn on_x_error(dpy: *mut xlib::Display, ev: *mut xlib::XErrorEv
         return f(dpy, ev);
     }
     0
+}
+
+/// Route X errors through `on_x_error` once per process. Installing it from
+/// both the hotkey thread and the foreground watcher used to chain the
+/// handler onto itself; the old pointer then pointed back at our own handler
+/// and a single BadWindow recursed until the stack ran out.
+fn ensure_x_error_handler(xlib: &Xlib) {
+    X_ERR_INSTALLED.call_once(|| unsafe {
+        let prev = (xlib.XSetErrorHandler)(Some(on_x_error));
+        PREV_X_ERROR.store(
+            prev.map(|f| f as *const () as *mut c_void)
+                .unwrap_or(std::ptr::null_mut()),
+            Ordering::SeqCst,
+        );
+    });
 }
 
 /// X11 keysym name for an abstract key id (see `platform::KEY_TABLE`).
@@ -231,57 +249,98 @@ impl<'a> Grabber<'a> {
 
 pub struct HotkeyHandle {
     tx: Sender<HotkeyCmd>,
+    /// Write end of the self-pipe that wakes `poll` in the hotkey thread.
+    wake_fd: Option<RawFd>,
     join: Option<JoinHandle<()>>,
 }
 
 impl HotkeyHandle {
     pub fn send(&self, cmd: HotkeyCmd) {
         let _ = self.tx.send(cmd);
+        if let Some(fd) = self.wake_fd {
+            let byte = 1u8;
+            unsafe {
+                // Non-blocking: a full pipe already has the thread awake.
+                let _ = libc::write(fd, &byte as *const u8 as *const c_void, 1);
+            }
+        }
     }
 }
 
 impl Drop for HotkeyHandle {
     fn drop(&mut self) {
-        let _ = self.tx.send(HotkeyCmd::Shutdown);
+        self.send(HotkeyCmd::Shutdown);
         if let Some(j) = self.join.take() {
             let _ = j.join();
+        }
+        if let Some(fd) = self.wake_fd.take() {
+            unsafe {
+                let _ = libc::close(fd);
+            }
         }
     }
 }
 
 /// Registers global hotkeys on a dedicated X11 thread. The handle rebinds,
 /// suspends and shuts the thread down; per-action results land in `status`.
+/// The thread blocks in `poll(2)` on the X connection and a self-pipe instead
+/// of polling both every 8 ms, so an idle Starry burns no wakeups.
 pub fn spawn_hotkey_thread(
     tx: Sender<Hotkey>,
     initial: Vec<(Hotkey, String)>,
     status: Arc<Mutex<HotkeyStatus>>,
+    wake: WakeFn,
 ) -> HotkeyHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyCmd>();
+    // Self-pipe: both ends non-blocking and close-on-exec so ffmpeg/ffplay
+    // children never inherit them.
+    let mut raw = [0 as c_int; 2];
+    let pipe_ok = unsafe {
+        if libc::pipe(raw.as_mut_ptr()) == 0 {
+            for fd in raw {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+                let fdfl = libc::fcntl(fd, libc::F_GETFD);
+                if fdfl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+    let (read_fd, write_fd) = if pipe_ok {
+        (Some(raw[0]), Some(raw[1]))
+    } else {
+        (None, None)
+    };
     let st = status;
     let join = thread::spawn(move || {
-        let xlib = match Xlib::open() {
-            Ok(l) => l,
-            Err(_) => {
-                let mut guard = st.lock().unwrap();
+        let opened = Xlib::open().ok().and_then(|xlib| {
+            let dpy = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
+            if dpy.is_null() {
+                None
+            } else {
+                Some((xlib, dpy))
+            }
+        });
+        let Some((xlib, dpy)) = opened else {
+            if let Ok(mut guard) = st.lock() {
                 guard.state = [HotkeyState::Failed; Hotkey::COUNT];
                 guard.ready = true;
-                return;
             }
-        };
-        let dpy = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
-        if dpy.is_null() {
-            let mut guard = st.lock().unwrap();
-            guard.state = [HotkeyState::Failed; Hotkey::COUNT];
-            guard.ready = true;
+            if let Some(fd) = read_fd {
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+            }
             return;
-        }
+        };
         unsafe {
-            let prev = (xlib.XSetErrorHandler)(Some(on_x_error));
-            PREV_X_ERROR.store(
-                prev.map(|f| f as *const () as *mut c_void)
-                    .unwrap_or(std::ptr::null_mut()),
-                Ordering::SeqCst,
-            );
+            ensure_x_error_handler(&xlib);
             let root = (xlib.XDefaultRootWindow)(dpy);
             let mut g = Grabber {
                 xlib: &xlib,
@@ -295,6 +354,19 @@ pub fn spawn_hotkey_thread(
             let mut running = true;
             let mut ev: xlib::XEvent = std::mem::zeroed();
             let lock_mask = xlib::LockMask | xlib::Mod2Mask;
+            let xfd = (xlib.XConnectionNumber)(dpy);
+            let mut pfds = [
+                libc::pollfd {
+                    fd: xfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: read_fd.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
             while running {
                 loop {
                     match cmd_rx.try_recv() {
@@ -345,6 +417,9 @@ pub fn spawn_hotkey_thread(
                 }
                 while (xlib.XPending)(dpy) > 0 {
                     (xlib.XNextEvent)(dpy, &mut ev);
+                    // KeyRelease is ignored on purpose: auto-repeat is debounced
+                    // in the app so a held key cannot fire the same action twice
+                    // within one repeat window.
                     if ev.type_ == xlib::KeyPress {
                         let key = &ev.key;
                         let state = (key.state & !lock_mask) as c_uint;
@@ -354,20 +429,53 @@ pub fn spawn_hotkey_thread(
                             .iter()
                             .find(|r| r.keycode == code && r.mods == state)
                         {
-                            if !suspended {
-                                let _ = tx.send(reg.hk);
+                            if !suspended && tx.send(reg.hk).is_ok() {
+                                wake();
                             }
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(8));
+                pfds[0].revents = 0;
+                pfds[1].revents = 0;
+                // With no self-pipe the loop falls back to a 50 ms timeout.
+                let timeout = if read_fd.is_some() { -1 } else { 50 };
+                let n = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
+                if n < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if pfds[1].revents & libc::POLLIN != 0 {
+                    let mut buf = [0u8; 64];
+                    loop {
+                        let r = libc::read(
+                            pfds[1].fd,
+                            buf.as_mut_ptr() as *mut c_void,
+                            buf.len(),
+                        );
+                        if r <= 0 {
+                            break;
+                        }
+                    }
+                }
+                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    // X server connection is gone; nothing left to grab.
+                    break;
+                }
             }
             g.ungrab_all();
             let _ = (xlib.XCloseDisplay)(dpy);
         }
+        if let Some(fd) = read_fd {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
     });
     HotkeyHandle {
         tx: cmd_tx,
+        wake_fd: write_fd,
         join: Some(join),
     }
 }
@@ -376,16 +484,11 @@ pub fn spawn_hotkey_thread(
 
 /// Linux has no tray icon in this build; the app hides tray-only settings
 /// when `TRAY_SUPPORTED` is false.
-pub fn spawn_tray(_initial: TrayInfo) -> Option<(TrayHandle, Receiver<TrayEvent>)> {
+pub fn spawn_tray(_initial: TrayInfo, _wake: WakeFn) -> Option<(TrayHandle, Receiver<TrayEvent>)> {
     None
 }
 
-// ---------------------------------------------------------------- display / foreground app
-
-/// x11grab captures the whole X screen, so there is one logical display.
-pub fn monitor_count() -> u32 {
-    1
-}
+// ---------------------------------------------------------------- display / monitors
 
 fn run_quiet(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program)
@@ -400,6 +503,137 @@ fn run_quiet(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+#[derive(Clone, Debug)]
+struct MonitorInfo {
+    name: String,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+}
+
+/// xrandr costs a process spawn, so the layout is cached briefly. Monitors
+/// rarely change and a stale entry for a few seconds is harmless.
+const MONITOR_TTL: Duration = Duration::from_secs(8);
+
+static MONITORS: OnceLock<Mutex<(Instant, Vec<MonitorInfo>)>> = OnceLock::new();
+
+/// Parse one `xrandr --listmonitors` row, e.g.
+/// ` 0: +*DP-1 2560/597x1440/336+0+0  DP-1` (or `+-1920+0` for negative X).
+fn parse_monitor_line(line: &str) -> Option<(u32, MonitorInfo)> {
+    let mut parts = line.split_whitespace();
+    let index = parts.next()?.trim_end_matches(':').parse::<u32>().ok()?;
+    let name_tok = parts.next()?;
+    let geom = parts.next()?;
+    // <W>/<Wmm>x<H>/<Hmm>+<X>+<Y>
+    let (w_str, rest) = geom.split_once('/')?;
+    let (_wmm, rest) = rest.split_once('x')?;
+    let (h_str, rest) = rest.split_once('/')?;
+    let (_hmm, rest) = rest.split_once('+')?;
+    let (x_str, y_str) = rest.split_once('+')?;
+    let width = w_str.parse::<u32>().ok()?;
+    let height = h_str.parse::<u32>().ok()?;
+    let x = x_str.parse::<i32>().ok()?;
+    let y = y_str.parse::<i32>().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let name = name_tok.trim_start_matches(['+', '*']).to_string();
+    Some((
+        index,
+        MonitorInfo {
+            name,
+            width,
+            height,
+            x,
+            y,
+        },
+    ))
+}
+
+fn monitors() -> Vec<MonitorInfo> {
+    let cell = MONITORS.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(3600),
+            Vec::new(),
+        ))
+    });
+    let mut guard = cell.lock().unwrap();
+    if !guard.1.is_empty() && guard.0.elapsed() < MONITOR_TTL {
+        return guard.1.clone();
+    }
+    let mut list: Vec<MonitorInfo> = Vec::new();
+    if let Some(out) = run_quiet("xrandr", &["--listmonitors"]) {
+        for line in out.lines() {
+            if let Some((idx, info)) = parse_monitor_line(line) {
+                let idx = idx as usize;
+                if idx == list.len() {
+                    list.push(info);
+                } else if idx < list.len() {
+                    list[idx] = info;
+                } else {
+                    list.push(info);
+                }
+            }
+        }
+    }
+    if list.is_empty() {
+        // xrandr missing or failed: one logical screen. width 0 tells
+        // capture_input_args to let x11grab take the full root window.
+        list.push(MonitorInfo {
+            name: String::new(),
+            width: 0,
+            height: 0,
+            x: 0,
+            y: 0,
+        });
+    }
+    *guard = (Instant::now(), list.clone());
+    list
+}
+
+pub fn monitor_count() -> u32 {
+    monitors().len().max(1) as u32
+}
+
+/// Short label for a monitor picker entry, e.g. "Display 1 · DP-1".
+pub fn monitor_label(index: u32) -> String {
+    let list = monitors();
+    if let Some(m) = list.get(index as usize) {
+        if !m.name.is_empty() {
+            return format!("Display {} · {}", index + 1, m.name);
+        }
+    }
+    format!("Display {}", index + 1)
+}
+
+/// Human-readable caveat about the session type, shown as a banner in the
+/// wizard and Settings. `None` when X11 is the only display server present.
+pub fn session_warning() -> Option<String> {
+    let has = |k: &str| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
+    match (has("DISPLAY"), has("WAYLAND_DISPLAY")) {
+        (false, true) => Some(
+            "Wayland session without XWayland: there is no X display to capture or hook hotkeys on. Enable XWayland or log into an X11 session, then restart Starry."
+                .into(),
+        ),
+        (false, false) => Some(
+            "No X display found (DISPLAY is not set). Start Starry inside a graphical X11 or XWayland session."
+                .into(),
+        ),
+        (true, true) => Some(
+            "Wayland session detected: Starry captures and hooks hotkeys through XWayland. Native Wayland windows may capture as black, and hotkeys only reach Starry while an XWayland window has focus."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- foreground app
+
 fn process_comm(pid: u32) -> Option<String> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     let name = text.trim();
@@ -410,49 +644,167 @@ fn process_comm(pid: u32) -> Option<String> {
     }
 }
 
-/// Executable name of the focused window, used to label clips. Desktop shells,
-/// file managers and Starry itself fall back to "Desktop".
+static FG_LABEL: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+static FG_STARTED: Once = Once::new();
+
+fn foreground_cell() -> &'static Arc<Mutex<String>> {
+    FG_LABEL.get_or_init(|| Arc::new(Mutex::new("Desktop".into())))
+}
+
+/// Executable name of the focused window, used to label clips. A background
+/// X11 thread refreshes the cached value every 350 ms through Xlib, so no
+/// `xprop` process is spawned per clip. Desktop shells, file managers and
+/// Starry itself fall back to "Desktop".
 pub fn foreground_game_label() -> String {
-    let Some(root_props) = run_quiet("xprop", &["-root", "_NET_ACTIVE_WINDOW"]) else {
-        return "Desktop".into();
+    FG_STARTED.call_once(|| {
+        let cell = foreground_cell().clone();
+        let _ = thread::spawn(move || foreground_watch_loop(cell));
+    });
+    match foreground_cell().lock() {
+        Ok(g) => g.clone(),
+        Err(_) => "Desktop".into(),
+    }
+}
+
+fn foreground_watch_loop(cell: Arc<Mutex<String>>) {
+    let opened = Xlib::open().ok().and_then(|xlib| {
+        let dpy = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
+        if dpy.is_null() {
+            None
+        } else {
+            Some((xlib, dpy))
+        }
+    });
+    let Some((xlib, dpy)) = opened else {
+        return;
     };
-    let Some(win) = root_props
-        .split_once("window id #")
-        .map(|(_, rest)| rest.trim().trim_end_matches(',').trim())
-    else {
-        return "Desktop".into();
+    ensure_x_error_handler(&xlib);
+    let mut last = String::from("Desktop");
+    loop {
+        let label = unsafe { focused_label(&xlib, dpy) };
+        if label != last {
+            last = label.clone();
+            if let Ok(mut g) = cell.lock() {
+                *g = label;
+            }
+        }
+        thread::sleep(Duration::from_millis(350));
+    }
+}
+
+/// Read `_NET_ACTIVE_WINDOW` (falling back to the input focus), then resolve
+/// `_NET_WM_PID` to `/proc/<pid>/comm`, or `WM_CLASS` when the pid is absent.
+unsafe fn focused_label(xlib: &Xlib, dpy: *mut xlib::Display) -> String {
+    let root = (xlib.XDefaultRootWindow)(dpy);
+    let atom = |name: &str| -> xlib::Atom {
+        match CString::new(name) {
+            Ok(c) => (xlib.XInternAtom)(dpy, c.as_ptr(), 1),
+            Err(_) => 0,
+        }
     };
-    if win.is_empty() || win == "0x0" {
+    let active_atom = atom("_NET_ACTIVE_WINDOW");
+    let pid_atom = atom("_NET_WM_PID");
+
+    let mut win: xlib::Window = 0;
+    if active_atom != 0 {
+        let mut actual_type: xlib::Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: std::os::raw::c_ulong = 0;
+        let mut bytes_after: std::os::raw::c_ulong = 0;
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let status = (xlib.XGetWindowProperty)(
+            dpy,
+            root,
+            active_atom,
+            0,
+            1,
+            0,
+            xlib::XA_WINDOW,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut data,
+        );
+        if status == 0 && !data.is_null() {
+            if nitems >= 1 && actual_format == 32 {
+                // Format-32 property data arrives as an array of C longs.
+                win = *(data as *const xlib::Window);
+            }
+            (xlib.XFree)(data as *mut c_void);
+        }
+    }
+    if win == 0 {
+        let mut focus: xlib::Window = 0;
+        let mut revert: c_int = 0;
+        (xlib.XGetInputFocus)(dpy, &mut focus, &mut revert);
+        // 0 = None, 1 = PointerRoot: no single window owns the focus.
+        if focus > 1 {
+            win = focus;
+        }
+    }
+    if win == 0 {
         return "Desktop".into();
     }
-    let Some(props) = run_quiet("xprop", &["-id", win, "_NET_WM_PID", "WM_CLASS"]) else {
-        return "Desktop".into();
-    };
+
     let mut name = String::new();
-    if let Some(line) = props.lines().find(|l| l.starts_with("_NET_WM_PID")) {
-        if let Some(pid) = line
-            .split_once('=')
-            .and_then(|(_, v)| v.trim().parse::<u32>().ok())
-        {
-            if let Some(comm) = process_comm(pid) {
-                name = comm;
+    if pid_atom != 0 {
+        let mut actual_type: xlib::Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: std::os::raw::c_ulong = 0;
+        let mut bytes_after: std::os::raw::c_ulong = 0;
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let status = (xlib.XGetWindowProperty)(
+            dpy,
+            win,
+            pid_atom,
+            0,
+            1,
+            0,
+            xlib::XA_CARDINAL,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut data,
+        );
+        if status == 0 && !data.is_null() {
+            if nitems >= 1 && actual_format == 32 {
+                let pid = *(data as *const std::os::raw::c_long) as u32;
+                if pid != 0 {
+                    if let Some(comm) = process_comm(pid) {
+                        name = comm;
+                    }
+                }
             }
+            (xlib.XFree)(data as *mut c_void);
         }
     }
     if name.is_empty() {
-        if let Some(line) = props.lines().find(|l| l.starts_with("WM_CLASS")) {
-            if let Some((_, vals)) = line.split_once('=') {
-                let parts: Vec<&str> = vals
-                    .split(',')
-                    .map(|s| s.trim().trim_matches('"'))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if let Some(last) = parts.last() {
-                    name = (*last).to_string();
+        let mut hint: xlib::XClassHint = std::mem::zeroed();
+        if (xlib.XGetClassHint)(dpy, win, &mut hint) != 0 {
+            let read = |ptr: *mut std::os::raw::c_char| -> String {
+                if ptr.is_null() {
+                    return String::new();
                 }
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            };
+            let res_name = read(hint.res_name);
+            let res_class = read(hint.res_class);
+            if !hint.res_name.is_null() {
+                (xlib.XFree)(hint.res_name as *mut c_void);
             }
+            if !hint.res_class.is_null() {
+                (xlib.XFree)(hint.res_class as *mut c_void);
+            }
+            name = if !res_class.is_empty() {
+                res_class
+            } else {
+                res_name
+            };
         }
     }
+
     let lower = name.to_ascii_lowercase();
     let desktop_like = lower.is_empty()
         || lower == "starry"
@@ -660,26 +1012,46 @@ pub fn find_ffmpeg(configured: Option<&str>) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- capture input
 
-/// FFmpeg arguments for capturing the X11 / XWayland screen with x11grab,
-/// letterboxed to 1920×1080 nv12. `monitor` is unused: x11grab captures the
-/// whole X screen (which on XWayland is the combined desktop).
-pub fn capture_input_args(_monitor: u32, _encoder: &str) -> Vec<String> {
+/// FFmpeg arguments for capturing one X11 / XWayland monitor with x11grab,
+/// letterboxed to 1920×1080 nv12. `monitor` indexes the cached `xrandr
+/// --listmonitors` layout; out-of-range values clamp to the first monitor and
+/// a missing xrandr falls back to the whole root window.
+pub fn capture_input_args(monitor: u32, _encoder: &str) -> Vec<String> {
     let display = std::env::var("DISPLAY")
         .ok()
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| ":0".into());
-    vec![
+    let list = monitors();
+    let m = list.get(monitor as usize).or_else(|| list.first());
+    // A deeper input queue keeps x11grab from dropping frames when the X
+    // server stalls briefly (compositor hiccup, resolution change).
+    let mut args: Vec<String> = vec![
+        "-thread_queue_size".into(),
+        "1024".into(),
         "-f".into(),
         "x11grab".into(),
         "-framerate".into(),
         "60".into(),
-        "-i".into(),
-        format!("{display}+0,0"),
-        "-vf".into(),
+        "-draw_mouse".into(),
+        "1".into(),
+    ];
+    let mut input = format!("{display}+0,0");
+    if let Some(m) = m {
+        if m.width > 0 && m.height > 0 {
+            args.push("-video_size".into());
+            args.push(format!("{}x{}", m.width, m.height));
+            input = format!("{display}+{},{}", m.x, m.y);
+        }
+    }
+    args.push("-i".into());
+    args.push(input);
+    args.push("-vf".into());
+    args.push(
         "scale=1920:1080:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
 pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,format=nv12"
             .into(),
-    ]
+    );
+    args
 }
 
 // ---------------------------------------------------------------- autostart (XDG)
@@ -833,5 +1205,37 @@ pub fn system_fonts() -> SystemFonts {
             "NotoSansMono-Regular.ttf",
             "UbuntuMono-R.ttf",
         ]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_primary_monitor_row() {
+        let line = " 0: +*DP-1 2560/597x1440/336+0+0  DP-1";
+        let (idx, m) = parse_monitor_line(line).expect("row should parse");
+        assert_eq!(idx, 0);
+        assert_eq!(m.name, "DP-1");
+        assert_eq!((m.width, m.height), (2560, 1440));
+        assert_eq!((m.x, m.y), (0, 0));
+    }
+
+    #[test]
+    fn parses_secondary_monitor_with_negative_offset() {
+        let line = " 1: +HDMI-1 1920/527x1080/296+-1920+0  HDMI-1";
+        let (idx, m) = parse_monitor_line(line).expect("negative origin should parse");
+        assert_eq!(idx, 1);
+        assert_eq!(m.name, "HDMI-1");
+        assert_eq!((m.width, m.height), (1920, 1080));
+        assert_eq!((m.x, m.y), (-1920, 0));
+    }
+
+    #[test]
+    fn rejects_header_and_malformed_rows() {
+        assert!(parse_monitor_line("Monitors: 1").is_none());
+        assert!(parse_monitor_line(" 0: +*DP-1 unknown").is_none());
+        assert!(parse_monitor_line(" 0: +*DP-1 0/0x1440/336+0+0 DP-1").is_none());
     }
 }

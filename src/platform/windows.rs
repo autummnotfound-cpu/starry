@@ -48,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     parse_chord, Chord, Hotkey, HotkeyCmd, HotkeyState, HotkeyStatus, TrayCmd, TrayEvent,
-    TrayHandle, TrayInfo,
+    TrayHandle, TrayInfo, WakeFn,
 };
 
 pub const FFMPEG_EXE: &str = "ffmpeg.exe";
@@ -216,6 +216,7 @@ pub fn spawn_hotkey_thread(
     tx: Sender<Hotkey>,
     initial: Vec<(Hotkey, String)>,
     status: Arc<Mutex<HotkeyStatus>>,
+    wake: WakeFn,
 ) -> HotkeyHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyCmd>();
     let (id_tx, id_rx) = mpsc::channel::<u32>();
@@ -246,7 +247,9 @@ pub fn spawn_hotkey_thread(
                 let id = msg.wParam.0 as i32;
                 if !suspended {
                     if let Some(hk) = Hotkey::from_id(id) {
-                        let _ = tx.send(hk);
+                        if tx.send(hk).is_ok() {
+                            wake();
+                        }
                     }
                 }
             } else if msg.message == WM_APP_HOTKEY_CMD {
@@ -309,6 +312,7 @@ const CMD_QUIT: i32 = 30;
 
 static TRAY_INFO_CELL: OnceLock<Mutex<TrayInfo>> = OnceLock::new();
 static TRAY_TX_CELL: OnceLock<Mutex<Option<Sender<TrayEvent>>>> = OnceLock::new();
+static TRAY_WAKE_CELL: OnceLock<Mutex<Option<WakeFn>>> = OnceLock::new();
 
 fn tray_info_cell() -> &'static Mutex<TrayInfo> {
     TRAY_INFO_CELL.get_or_init(|| Mutex::new(TrayInfo::default()))
@@ -316,6 +320,17 @@ fn tray_info_cell() -> &'static Mutex<TrayInfo> {
 
 fn tray_tx_cell() -> &'static Mutex<Option<Sender<TrayEvent>>> {
     TRAY_TX_CELL.get_or_init(|| Mutex::new(None))
+}
+
+/// Forward a tray click to the app's event loop right away.
+fn wake_from_tray() {
+    let cb = TRAY_WAKE_CELL
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -381,7 +396,9 @@ fn popup_menu(hwnd: HWND) {
         };
         if let Some(ev) = event {
             if let Some(tx) = tray_tx_cell().lock().ok().and_then(|g| g.clone()) {
-                let _ = tx.send(ev);
+                if tx.send(ev).is_ok() {
+                    wake_from_tray();
+                }
             }
         }
     }
@@ -398,7 +415,9 @@ unsafe extern "system" fn tray_wndproc(
             let mouse = lparam.0 as u32;
             if mouse == WM_LBUTTONUP || mouse == WM_LBUTTONDBLCLK {
                 if let Some(tx) = tray_tx_cell().lock().ok().and_then(|g| g.clone()) {
-                    let _ = tx.send(TrayEvent::Show);
+                    if tx.send(TrayEvent::Show).is_ok() {
+                        wake_from_tray();
+                    }
                 }
             } else if mouse == WM_RBUTTONUP || mouse == WM_CONTEXTMENU {
                 popup_menu(hwnd);
@@ -485,9 +504,12 @@ unsafe fn create_tray_icon() -> Option<HICON> {
 
 /// Spawns the notification-area icon on its own thread. Returns the handle
 /// (for tooltip/menu updates and clean removal) plus the event receiver.
-pub fn spawn_tray(initial: TrayInfo) -> Option<(TrayHandle, Receiver<TrayEvent>)> {
+pub fn spawn_tray(initial: TrayInfo, wake: WakeFn) -> Option<(TrayHandle, Receiver<TrayEvent>)> {
     if let Ok(mut g) = tray_info_cell().lock() {
         *g = initial.clone();
+    }
+    if let Ok(mut g) = TRAY_WAKE_CELL.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(wake);
     }
     let (ev_tx, ev_rx) = mpsc::channel::<TrayEvent>();
     if let Ok(mut g) = tray_tx_cell().lock() {
@@ -632,6 +654,17 @@ pub fn spawn_tray(initial: TrayInfo) -> Option<(TrayHandle, Receiver<TrayEvent>)
 
 pub fn monitor_count() -> u32 {
     unsafe { GetSystemMetrics(SM_CMONITORS).max(1) as u32 }
+}
+
+/// Short label for a monitor picker entry, e.g. "Display 1".
+pub fn monitor_label(index: u32) -> String {
+    format!("Display {}", index + 1)
+}
+
+/// Windows has no session-type caveat: capture and hotkeys work on the
+/// desktop as-is.
+pub fn session_warning() -> Option<String> {
+    None
 }
 
 #[allow(dead_code)]

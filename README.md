@@ -2,14 +2,14 @@
 
 1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player.
 
-## What's new in v1.0.0
+## What's new in v1.1.0
 
-- **System tray icon** (Windows): Open, Save clip 1/2/3, Start / Stop recording, Quit. Closing the window can minimize to the tray instead of quitting, and a tray balloon shows once when it does.
-- **Clip thumbnails**: the Clips library and Home's **Recent captures** strip render real frame previews, with a kind-colored badge when a preview isn't available yet.
-- **Home · Recent captures**: the six newest clips as large cards. Click one to play it, or jump to the full library.
-- **Start with login**: one switch in Settings → App. Windows writes the current-user Run entry; Linux writes `~/.config/autostart/starry.desktop`. If the OS refuses, the switch reverts and says why.
-- **About card**: version, platform, Copy diagnostics, Open GitHub, Open config folder.
-- **Linux build**: the same app compiled natively for X11 / XWayland desktops.
+- **Real setup wizard**: step gating (missing encoder, bad hotkeys, unwritable folder), a **Test capture** button that records a real 1.6 s clip from the selected display and shows a decoded frame plus encode time and file size, live folder write-check with existing clip count, step fade-in, an amber session warning banner when the Linux display server can't support capture or hotkeys, and a start-with-login switch on the Ready step.
+- **Visual refinement**: gradient primary/danger/violet buttons with stacked soft glow, gradient clip tiles and buffer progress bars, glowing selected nav item and logo badge, card shadows, gradient section bars, pulsing chip halo, star-field generated once and cached, and a subtle background vignette. Monitor pickers show names (`Display 1 · DP-1`).
+- **Faster and lighter**: capture startup (process spawn, warm-up, stale-session cleanup) and thumbnail decodes run on worker threads; the segment list read is throttled; the UI drops to 2 fps when idle; the Linux hotkey thread blocks in `poll(2)` on the X connection plus a self-pipe instead of waking every 8 ms; Windows hotkey/tray wake the UI directly; live CPU/RAM chips only refresh twice a second; wizard filesystem checks are debounced and off-thread.
+- **Fixed**: unset hotkeys no longer collapse to dead default keys or report false duplicates; the Linux X error handler no longer chains onto itself (which could overflow the stack on a BadWindow); Linux foreground-app detection no longer spawns `xprop` per clip; Linux auto-repeat no longer fires a held hotkey repeatedly.
+- **Linux**: multi-monitor discovery through `xrandr --listmonitors` (cached), per-output geometry passed to `x11grab`, monitor names in pickers, X11 foreground app watcher via Xlib (no `xprop` package needed), Wayland/XWayland session detection with a plain-language warning, and clearer grip/audio handling.
+- **v1.0.0**: system tray icon (Windows), clickable clip thumbnails and Home **Recent captures**, Start with login, About card, and the first native Linux build.
 
 ## Run it
 
@@ -26,37 +26,42 @@ Download `Starry-Linux-x86_64.tar.gz`, unpack, and run `./Starry/Starry`. Starry
 Runtime packages (Debian/Ubuntu names):
 
 ```
-sudo apt install ffmpeg pulseaudio-utils x11-utils
+sudo apt install ffmpeg pulseaudio-utils x11-xserver-utils
 ```
 
-- `ffmpeg` — capture and encoding (`x11grab`, `x11` input for hotkeys is built into Starry, `ffprobe`/`ffplay` ship with the same package)
+- `ffmpeg` — capture and encoding (`x11grab`; `ffprobe`/`ffplay` ship with the same package)
 - `pulseaudio-utils` — `parec` for recording what your speakers play (on PipeWire, install `pipewire-pulse`; its Pulse compatibility layer provides `parec` as well)
-- `x11-utils` — `xprop`, used to name the focused app in clip metadata
+- `x11-xserver-utils` — optional, provides `xrandr` for multi-monitor names and geometry. Without it Starry captures the whole X screen as Display 1.
+
+X11 hotkeys, the foreground-app label, and desktop integration are built into the Starry binary through `libX11` — no `xprop` or `x11-utils` package is needed.
 
 On Arch-based distros (tested instructions for **CachyOS**):
 
 ```
-sudo pacman -S --needed ffmpeg libpulse xorg-xprop gtk3
+sudo pacman -S --needed ffmpeg libpulse gtk3
+sudo pacman -S --needed xorg-xrandr   # optional: multi-monitor discovery
 ```
 
 - `ffmpeg` — capture and H.264 encoding (CPU fallback works out of the box; NVIDIA/Intel hardware encoding is picked automatically when the drivers expose it)
 - `libpulse` — provides `parec`; works through PipeWire's Pulse layer, which CachyOS runs by default
-- `xorg-xprop` — the app label helper
 - `gtk3` — needed for the "choose folder" dialog
+- `xorg-xrandr` — optional, lets the Display picker list each monitor by name and capture only the selected output
 
-CachyOS's KDE Plasma defaults to Wayland. At the SDDM login screen pick the **Plasma (X11)** session (if it isn't listed, install `plasma-x11-session`, then reboot). Under Wayland the window opens and audio works, but global hotkeys don't fire outside the app and screen capture fails — that is a Wayland restriction, not a Starry bug. The Linux build also has one logical display: it grabs the whole X screen and scales it to 1080p60.
+CachyOS's KDE Plasma defaults to Wayland. At the SDDM login screen pick the **Plasma (X11)** session (if it isn't listed, install `plasma-x11-session`, then reboot). Under Wayland the window opens and audio works, but native Wayland outputs cannot be grabbed by X11 tools and global grabs only reach XWayland windows. Starry shows an amber banner in the wizard when it detects that situation instead of failing silently.
 
 **Session requirements:** run Starry under **X11**, or under **XWayland** with global shortcuts permitted. Global hotkeys use `XGrabKey` on the X display and capture uses `x11grab`, so a pure Wayland session does not expose either. On GNOME Wayland, log into "Ubuntu on Xorg" (or equivalent). On KDE Plasma Wayland, XWayland apps may not receive global grabs unless the compositor allows them; an X11 session is the reliable choice.
 
 Linux specifics:
 
-- **One display.** `x11grab` captures the whole X screen and letterboxes it to 1920×1080. Use Settings → Capture to pick the encoder (NVENC → QSV → libx264).
+- **Multi-monitor.** With `xrandr` installed, Settings → Capture and the wizard list every monitor (`Display 1 · DP-1`, …). The selected monitor's geometry is passed directly to `x11grab` (`-video_size WxH` and `display+X,Y`) so laptop displays, ultrawides and side-by-side setups capture their own region and letterbox to 1920×1080. Without `xrandr`, Display 1 captures the full X screen. The monitor list is cached for 8 seconds.
 - **System audio only.** `parec --device=@DEFAULT_MONITOR@` records the default sink's monitor; microphones are not recorded.
+- **Clip app labels** are read in-process from `_NET_ACTIVE_WINDOW` → `_NET_WM_PID` → `/proc/<pid>/comm` (with `WM_CLASS` as a fallback) every 350 ms; desktop shells, file managers, and Starry itself fall back to "Desktop".
 - **No tray icon.** Closing the window quits on Linux. The tray setting is hidden.
 - **Start with login** writes an XDG autostart entry.
 - **Show in folder** opens the containing folder with `xdg-open`.
 - **Desktop entry:** `starry.desktop` is included in the tarball if you want a launcher icon.
 - **CPU / RAM chips** are read from `/proc`.
+- **Low idle wakeups**: the hotkey thread blocks in `poll(2)` and wakes only on X events or commands; the UI repaints at 2 fps when idle and 30 fps only while recording, testing, or animating.
 - `./Starry --selftest` runs a headless end-to-end check (capture, loopback audio, clip save, long recording, ffprobe validation) and logs to `$TMPDIR/starry-selftest.log`.
 
 ## First run
@@ -64,12 +69,14 @@ Linux specifics:
 A 5-step setup wizard opens:
 
 1. **Welcome** — what Starry does.
-2. **Capture** — picks the fastest working encoder (on Windows AMD → NVIDIA → Intel → CPU; on Linux NVIDIA → Intel → CPU), shows the capture format, and lists the desktop loopback audio status.
-3. **Clips** — edit each slot's clip length (5–300 s) and rebind the three clip hotkeys plus the long-recording hotkey. Click a hotkey, press the new chord (modifiers held, F1–F24, letters, digits, or navigation keys). Esc cancels; conflicts are shown per slot.
-4. **Folder** — pick where clips go and edit the saved-file name format. Tokens: `{game}`, `{date}`, `{time}`, `{timestamp}`, `{kind}` (with `{kind}` becoming `clip<N>` or `recording`).
-5. **Ready** — summary; Finish saves and starts the replay buffer.
+2. **Capture** — picks the fastest working encoder (on Windows AMD → NVIDIA → Intel → CPU; on Linux NVIDIA → Intel → CPU), lists the desktop loopback audio status, and offers **Test capture**: it records a real 1.6 s clip from the selected display with the chosen encoder, decodes a frame from the file, and prints the encode time, file size and encoder. Continue waits until the probe finishes and is blocked while a test is still running.
+3. **Clips** — edit each slot's clip length (5–300 s) and rebind the three clip hotkeys plus the long-recording hotkey. Click a hotkey, press the new chord (modifiers held, F1–F24, letters, digits, or navigation keys). Esc cancels; conflicts are shown per slot. Hotkeys can be left as **Not set**; any assigned chord must be valid and unique.
+4. **Folder** — pick where clips go and edit the saved-file name format. Tokens: `{game}`, `{date}`, `{time}`, `{timestamp}`, `{kind}` (with `{kind}` becoming `clip<N>` or `recording`). The folder is created if needed and checked for real write access (a probe file is written and removed) as you type; it reports how many existing clips are already there, and Continue stays blocked until the folder is writable.
+5. **Ready** — full summary, including the selected display by name, encoder, buffer length, clips folder, hotkeys, and a **Start Starry when I sign in** switch; **Start Starry** saves and starts the replay buffer.
 
-Defaults: clip slots 15 s / 30 s / 60 s on `F8` / `F9` / `F10`, long recording on `F11`.
+Defaults: clip slots 15 s / 30 s / 60 s on `F8` / `F9` / `F10`, long recording on `Ctrl+Shift+R`.
+
+Each step fades in, and the wizard reopens from Settings → App → Setup wizard without losing your settings.
 
 ## Daily use
 

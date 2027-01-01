@@ -155,11 +155,22 @@ impl Config {
         let defaults = default_clip_slots();
         for (i, slot) in self.clips.iter_mut().enumerate() {
             slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
-            slot.hotkey = platform::canonical_chord(&slot.hotkey)
-                .unwrap_or_else(|| defaults[i].hotkey.clone());
+            // An empty hotkey is a deliberate "Not set" — keep it empty instead
+            // of quietly binding the default key the user cleared. Only broken
+            // non-empty chords fall back to the slot default.
+            slot.hotkey = if slot.hotkey.trim().is_empty() {
+                String::new()
+            } else {
+                platform::canonical_chord(&slot.hotkey)
+                    .unwrap_or_else(|| defaults[i].hotkey.clone())
+            };
         }
-        self.long_hotkey = platform::canonical_chord(&self.long_hotkey)
-            .unwrap_or_else(|| DEFAULT_LONG_HOTKEY.to_string());
+        self.long_hotkey = if self.long_hotkey.trim().is_empty() {
+            String::new()
+        } else {
+            platform::canonical_chord(&self.long_hotkey)
+                .unwrap_or_else(|| DEFAULT_LONG_HOTKEY.to_string())
+        };
         self.filename_format = self.filename_format.trim().to_string();
         if validate_filename_format(&self.filename_format).is_err() {
             self.filename_format = DEFAULT_FILENAME_FORMAT.to_string();
@@ -167,20 +178,23 @@ impl Config {
 
         // Duplicate chords resolve back to the slot default; if that is taken too, clear it
         // so the UI shows "not set" and the user can rebind instead of a silent dead key.
+        // Empty ("Not set") entries neither claim a chord nor get replaced.
         let mut seen: HashSet<String> = HashSet::new();
         for i in 0..CLIP_COUNT {
             let current = self.clips[i].hotkey.clone();
-            if current.is_empty() || !seen.insert(current) {
+            if current.is_empty() {
+                continue;
+            }
+            if !seen.insert(current) {
                 let d = defaults[i].hotkey.clone();
                 if seen.insert(d.clone()) {
                     self.clips[i].hotkey = d;
                 } else {
                     self.clips[i].hotkey.clear();
-                    seen.remove(&self.clips[i].hotkey);
                 }
             }
         }
-        if self.long_hotkey.is_empty() || !seen.insert(self.long_hotkey.clone()) {
+        if !self.long_hotkey.is_empty() && !seen.insert(self.long_hotkey.clone()) {
             let d = DEFAULT_LONG_HOTKEY.to_string();
             if seen.insert(d.clone()) {
                 self.long_hotkey = d;
@@ -224,11 +238,15 @@ impl Config {
         out
     }
 
-    /// First chord that appears on more than one action, if any.
+    /// First chord that appears on more than one action, if any. Unset
+    /// (empty) actions never collide with each other.
     pub fn duplicate_hotkey(&self) -> Option<String> {
         let mut seen: HashSet<String> = HashSet::new();
         for (_, chord) in self.hotkey_pairs() {
-            let key = chord.to_ascii_lowercase();
+            let key = chord.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
             if !seen.insert(key) {
                 return Some(chord);
             }
@@ -243,5 +261,58 @@ impl Config {
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
         fs::write(&path, text).map_err(|e| format!("write config: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_keeps_unset_hotkeys_empty() {
+        let mut cfg = Config::default();
+        cfg.clips[0].hotkey = "  ".into();
+        cfg.clips[1].hotkey = String::new();
+        cfg.long_hotkey = String::new();
+        cfg.normalize();
+        assert_eq!(cfg.clips[0].hotkey, "");
+        assert_eq!(cfg.clips[1].hotkey, "");
+        assert_eq!(cfg.long_hotkey, "");
+        assert_eq!(cfg.clips[2].hotkey, "F10");
+    }
+
+    #[test]
+    fn duplicate_hotkey_ignores_unset_actions() {
+        let mut cfg = Config::default();
+        cfg.clips[0].hotkey = String::new();
+        cfg.clips[1].hotkey = String::new();
+        cfg.long_hotkey = String::new();
+        assert_eq!(cfg.duplicate_hotkey(), None);
+        cfg.long_hotkey = "Ctrl+Shift+R".into();
+        cfg.clips[2].hotkey = "ctrl+shift+r".into();
+        // The second action in pair order is the duplicate that gets reported.
+        assert_eq!(cfg.duplicate_hotkey().as_deref(), Some("Ctrl+Shift+R"));
+    }
+
+    #[test]
+    fn normalize_resolves_duplicate_to_default_or_clears() {
+        let mut cfg = Config::default();
+        cfg.clips[0].hotkey = "F9".into(); // collides with slot 1
+        cfg.normalize();
+        // Slot 0 keeps F9 (first claim); slot 1 falls back to its default F9
+        // which is taken, so it clears instead of staying a dead duplicate.
+        assert_eq!(cfg.clips[0].hotkey, "F9");
+        assert_eq!(cfg.clips[1].hotkey, "");
+        assert_eq!(cfg.clips[2].hotkey, "F10");
+        assert_eq!(cfg.duplicate_hotkey(), None);
+        assert_eq!(cfg.long_hotkey, "Ctrl+Shift+R");
+    }
+
+    #[test]
+    fn normalize_canonicalizes_valid_chords() {
+        let mut cfg = Config::default();
+        cfg.clips[0].hotkey = "ctrl+alt+k".into();
+        cfg.normalize();
+        assert_eq!(cfg.clips[0].hotkey, "Ctrl+Alt+K");
     }
 }

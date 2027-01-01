@@ -4,6 +4,12 @@
 //! app stays free of `cfg` noise.
 
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+/// Repaint callback handed to background threads (hotkey listener, tray) so a
+/// key press or tray click redraws the UI immediately instead of waiting for
+/// the idle repaint cadence.
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(target_os = "linux")]
 mod linux;
