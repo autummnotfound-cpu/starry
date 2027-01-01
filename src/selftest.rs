@@ -1,6 +1,7 @@
 //! Headless end-to-end check: starts capture + loopback audio, samples CPU/RAM,
 //! saves a short replay clip and a short long-form recording, then verifies both
-//! files with ffprobe. Run with `Starry.exe --selftest`; log lands in
+//! files with ffprobe (or FFmpeg's own stream report when ffprobe is absent, as
+//! in the slim Windows package). Run with `Starry.exe --selftest`; log lands in
 //! `%TEMP%\starry-selftest.log` (and stdout when a console is attached).
 
 use std::fs;
@@ -99,6 +100,126 @@ fn run_ffprobe(ffprobe: &Path, file: &Path) -> Result<ProbeInfo, String> {
     Ok(parse_probe(&String::from_utf8_lossy(&out.stdout)))
 }
 
+fn parse_hms(tok: &str) -> Option<f64> {
+    let mut parts = tok.trim().split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+fn parse_resolution(tok: &str) -> Option<(u32, u32)> {
+    let first = tok.trim().split([' ', '[']).next()?;
+    let (w, h) = first.split_once('x')?;
+    if !w.chars().all(|c| c.is_ascii_digit()) || !h.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+fn layout_channels(tok: &str) -> Option<u32> {
+    match tok {
+        "mono" => Some(1),
+        "stereo" | "downmix" => Some(2),
+        "2.1" => Some(3),
+        "3.0" | "3.0(back)" => Some(3),
+        "4.0" | "quad" | "quad(side)" => Some(4),
+        "5.0" => Some(5),
+        "5.1" | "5.1(side)" => Some(6),
+        "6.1" => Some(7),
+        "7.1" | "7.1(wide)" => Some(8),
+        _ => None,
+    }
+}
+
+/// Stream summary parsed from `ffmpeg -i` stderr. Used when ffprobe is not
+/// shipped with the package, so verification needs only the bundled ffmpeg.
+fn parse_ffmpeg_probe(stderr: &str, size: u64) -> ProbeInfo {
+    let mut info = ProbeInfo {
+        width: 0,
+        height: 0,
+        fps: String::new(),
+        video_codec: String::new(),
+        audio_codec: None,
+        audio_channels: None,
+        duration: 0.0,
+        size,
+    };
+    for line in stderr.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Duration:") {
+            if let Some(tok) = rest.split(',').next().and_then(|t| parse_hms(t.trim())) {
+                info.duration = tok;
+            }
+        }
+        if let Some(pos) = line.find("Video: ") {
+            let rest = &line[pos + 7..];
+            if info.video_codec.is_empty() {
+                info.video_codec = rest
+                    .split([' ', '('])
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            for tok in rest.split(',') {
+                let t = tok.trim();
+                if let Some((w, h)) = parse_resolution(t) {
+                    if info.width == 0 {
+                        info.width = w;
+                        info.height = h;
+                    }
+                }
+                if info.fps.is_empty() {
+                    if let Some(n) = t.strip_suffix(" fps") {
+                        let n = n.trim();
+                        if !n.is_empty() {
+                            info.fps = n.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = line.find("Audio: ") {
+            let rest = &line[pos + 7..];
+            if info.audio_codec.is_none() {
+                info.audio_codec = rest
+                    .split([' ', '('])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            for tok in rest.split(',') {
+                let t = tok.trim();
+                if info.audio_channels.is_none() {
+                    info.audio_channels = layout_channels(t);
+                }
+            }
+        }
+    }
+    info
+}
+
+fn run_ffmpeg_probe(ffmpeg: &Path, file: &Path) -> Result<ProbeInfo, String> {
+    let mut cmd = Command::new(ffmpeg);
+    platform::hide_console(&mut cmd);
+    let out = cmd
+        .args(["-hide_banner", "-i"])
+        .arg(file)
+        .args(["-f", "null", "-"])
+        .output()
+        .map_err(|e| format!("launch ffmpeg probe: {e}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg probe exited {}: {}",
+            out.status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+    let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    Ok(parse_ffmpeg_probe(&stderr, size))
+}
+
 pub fn run() -> i32 {
     let log_path = std::env::temp_dir().join("starry-selftest.log");
     let mut log = String::new();
@@ -122,7 +243,11 @@ pub fn run() -> i32 {
         }};
     }
 
-    line!("Starry selftest · {}", now_iso());
+    line!(
+        "Starry selftest · {} · {}",
+        platform::EDITION_NAME,
+        now_iso()
+    );
     line!("OS: {} {}", std::env::consts::OS, std::env::consts::ARCH);
 
     // ---------------------------------------------------------- ffmpeg + encoder
@@ -153,7 +278,7 @@ pub fn run() -> i32 {
         ffprobe
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found (stream verification skipped)".into())
+            .unwrap_or_else(|| "not found (using ffmpeg stream probe)".into())
     );
 
     // ---------------------------------------------------------- audio + tone
@@ -471,68 +596,68 @@ pub fn run() -> i32 {
     audio.stop();
 
     // ---------------------------------------------------------- verify files
-    if let Some(ffprobe) = ffprobe {
-        for (label, meta) in [
-            ("clip", clip_meta.as_ref()),
-            ("recording", rec_meta.as_ref()),
-        ] {
-            let Some(meta) = meta else {
-                continue;
-            };
-            let path = clips_dir.join(&meta.file_name);
-            match run_ffprobe(&ffprobe, &path) {
-                Ok(p) => {
-                    line!(
-                        "{label} probe: video {} {}x{} fps {} · audio {:?} channels {:?} · duration {:.3} s · size {} bytes",
-                        p.video_codec,
-                        p.width,
-                        p.height,
-                        p.fps,
-                        p.audio_codec,
-                        p.audio_channels,
-                        p.duration,
-                        p.size
-                    );
+    for (label, meta) in [
+        ("clip", clip_meta.as_ref()),
+        ("recording", rec_meta.as_ref()),
+    ] {
+        let Some(meta) = meta else {
+            continue;
+        };
+        let path = clips_dir.join(&meta.file_name);
+        let probed = match &ffprobe {
+            Some(p) => run_ffprobe(p, &path).map(|p| (p, "ffprobe")),
+            None => run_ffmpeg_probe(&ffmpeg, &path).map(|p| (p, "ffmpeg")),
+        };
+        match probed {
+            Ok((p, tool)) => {
+                line!(
+                    "{label} probe ({tool}): video {} {}x{} fps {} · audio {:?} channels {:?} · duration {:.3} s · size {} bytes",
+                    p.video_codec,
+                    p.width,
+                    p.height,
+                    p.fps,
+                    p.audio_codec,
+                    p.audio_channels,
+                    p.duration,
+                    p.size
+                );
+                check!(
+                    p.video_codec == "h264",
+                    format!("{label} video codec h264"),
+                    format!("{label} video codec is {:?}, expected h264", p.video_codec)
+                );
+                check!(
+                    p.width == OUTPUT_W && p.height == OUTPUT_H,
+                    format!("{label} is {OUTPUT_W}x{OUTPUT_H}"),
+                    format!("{label} is {}x{}, expected {OUTPUT_W}x{OUTPUT_H}", p.width, p.height)
+                );
+                let fps_ok = p.fps == format!("{OUTPUT_FPS}/1") || p.fps == OUTPUT_FPS.to_string();
+                check!(
+                    fps_ok,
+                    format!("{label} is {OUTPUT_FPS} fps"),
+                    format!("{label} fps is {:?}, expected {OUTPUT_FPS}/1", p.fps)
+                );
+                let dur_ok = p.duration >= CLIP_SECS - 0.45 && p.duration <= RECORD_SECS + 0.75;
+                check!(
+                    dur_ok,
+                    format!("{label} duration {:.2} s in range", p.duration),
+                    format!("{label} duration {:.2} s out of range {CLIP_SECS}..{:.2}", p.duration, RECORD_SECS + 0.75)
+                );
+                if tone_started {
                     check!(
-                        p.video_codec == "h264",
-                        format!("{label} video codec h264"),
-                        format!("{label} video codec is {:?}, expected h264", p.video_codec)
+                        p.audio_codec.as_deref() == Some("aac"),
+                        format!("{label} has AAC audio ({:?}, {} ch)", p.audio_codec, p.audio_channels.unwrap_or(0)),
+                        format!("{label} missing AAC audio (got {:?})", p.audio_codec)
                     );
-                    check!(
-                        p.width == OUTPUT_W && p.height == OUTPUT_H,
-                        format!("{label} is {OUTPUT_W}x{OUTPUT_H}"),
-                        format!("{label} is {}x{}, expected {OUTPUT_W}x{OUTPUT_H}", p.width, p.height)
-                    );
-                    let fps_ok = p.fps == format!("{OUTPUT_FPS}/1") || p.fps == OUTPUT_FPS.to_string();
-                    check!(
-                        fps_ok,
-                        format!("{label} is {OUTPUT_FPS} fps"),
-                        format!("{label} fps is {:?}, expected {OUTPUT_FPS}/1", p.fps)
-                    );
-                    let dur_ok = p.duration >= CLIP_SECS - 0.45 && p.duration <= RECORD_SECS + 0.75;
-                    check!(
-                        dur_ok,
-                        format!("{label} duration {:.2} s in range", p.duration),
-                        format!("{label} duration {:.2} s out of range {CLIP_SECS}..{:.2}", p.duration, RECORD_SECS + 0.75)
-                    );
-                    if tone_started {
-                        check!(
-                            p.audio_codec.as_deref() == Some("aac"),
-                            format!("{label} has AAC audio ({:?}, {} ch)", p.audio_codec, p.audio_channels.unwrap_or(0)),
-                            format!("{label} missing AAC audio (got {:?})", p.audio_codec)
-                        );
-                    } else {
-                        line!("note: no tone source · audio track not required for {label}");
-                    }
-                }
-                Err(e) => {
-                    line!("FAIL: {label} ffprobe: {e}");
-                    failures.push(format!("{label} ffprobe"));
+                } else {
+                    line!("note: no tone source · audio track not required for {label}");
                 }
             }
+            Err(e) => {
+                line!("FAIL: {label} probe: {e}");
+                failures.push(format!("{label} probe"));
+            }
         }
-    } else {
-        line!("note: ffprobe not found · skipped stream verification");
     }
 
     // Library view
@@ -589,5 +714,34 @@ fn stop_tone(tone: &mut Option<Child>) {
     if let Some(mut c) = tone.take() {
         let _ = c.kill();
         let _ = c.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_STDERR: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':\n  Duration: 00:00:04.02, start: 0.000000, bitrate: 18000 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 60 fps, 60 tbr, 15360 tbn (default)\n  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 160 kb/s (default)\n";
+
+    #[test]
+    fn ffmpeg_probe_reads_video_audio_and_duration() {
+        let info = parse_ffmpeg_probe(SAMPLE_STDERR, 4096);
+        assert_eq!(info.video_codec, "h264");
+        assert_eq!((info.width, info.height), (1920, 1080));
+        assert_eq!(info.fps, "60");
+        assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(info.audio_channels, Some(2));
+        assert!((info.duration - 4.02).abs() < 1e-6);
+        assert_eq!(info.size, 4096);
+    }
+
+    #[test]
+    fn ffmpeg_probe_handles_silent_file() {
+        let text = "  Duration: 00:01:02.50, start: 0.000000, bitrate: 9000 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(progressive), 1280x720, 30 fps, 30 tbr, 15360 tbn\n";
+        let info = parse_ffmpeg_probe(text, 0);
+        assert_eq!((info.width, info.height), (1280, 720));
+        assert_eq!(info.fps, "30");
+        assert_eq!(info.audio_codec, None);
+        assert!(info.duration > 62.0 && info.duration < 63.0);
     }
 }

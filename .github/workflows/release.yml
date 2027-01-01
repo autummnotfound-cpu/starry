@@ -9,7 +9,7 @@ on:
       tag:
         description: "Existing release tag to attach the Linux tarball to"
         required: false
-        default: "v1.4.0"
+        default: "v1.5.0"
 
 permissions:
   contents: write
@@ -55,4 +55,4 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "Starry $TAG" --generate-notes
           fi
-          gh release upload "$TAG" dist/Starry-Linux-x86_64.tar.gz --clobber
+          gh release upload "$TAG" dist/Starry-Jeremy-Version-Linux-x86_64.tar.gz --clobber

@@ -227,12 +227,13 @@ fn tray_info_for(cfg: &Config, capturing: bool, recording: bool) -> TrayInfo {
         None if recording => "Stop long recording".to_string(),
         None => "Start long recording".to_string(),
     };
+    let edition = platform::EDITION_NAME;
     let tooltip = if recording {
-        "Starry — recording".to_string()
+        format!("Starry {edition} — recording")
     } else if capturing {
-        "Starry — instant replay ready".to_string()
+        format!("Starry {edition} — instant replay ready")
     } else {
-        "Starry — capture offline".to_string()
+        format!("Starry {edition} — capture offline")
     };
     TrayInfo {
         clip_labels,
@@ -1639,9 +1640,13 @@ impl StarryApp {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
-                        RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                            .size(10.5)
-                            .color(DIM),
+                        RichText::new(format!(
+                            "{} · v{}",
+                            platform::EDITION_NAME,
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(10.5)
+                        .color(DIM),
                     );
                     ui.add_space(3.0);
                     ui.label(
@@ -2601,8 +2606,9 @@ impl StarryApp {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "not found".to_string());
         let config_dir = crate::config::appdata_dir();
+        let edition = platform::EDITION_NAME;
         let diag = format!(
-            "Starry {version}\nPlatform: {}\nEncoder: {encoder_line}\nFFmpeg: {ffmpeg_line}\nAudio: {}\nConfig: {}\nClips folder: {}",
+            "Starry {version} · {edition}\nPlatform: {}\nEncoder: {encoder_line}\nFFmpeg: {ffmpeg_line}\nAudio: {}\nConfig: {}\nClips folder: {}",
             platform::PLATFORM_NAME,
             audio_line.0,
             config_dir.display(),
@@ -2620,6 +2626,7 @@ impl StarryApp {
             );
             ui.add_space(6.0);
             kv(ui, "Version", version);
+            kv(ui, "Edition", edition);
             kv(ui, "Platform", platform::PLATFORM_NAME);
             kv(ui, "Format", "1920×1080 · 60 fps · H.264 + AAC");
             kv(ui, "Encoder", &encoder_line);
@@ -2959,10 +2966,10 @@ impl StarryApp {
                             ui.add_space(8.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new(concat!(
-                                        "Starry v",
+                                    RichText::new(format!(
+                                        "Starry {} · v{} ; clipping is life ; 1080p60 instant replay ; clips save as standard MP4 files",
+                                        platform::EDITION_NAME,
                                         env!("CARGO_PKG_VERSION"),
-                                        " ; clipping is life ; 1080p60 instant replay ; clips save as standard MP4 files"
                                     ))
                                     .size(11.0)
                                     .color(DIM),
@@ -4709,6 +4716,16 @@ fn wizard_welcome(ui: &mut egui::Ui, inner_w: f32, w: &Wizard) {
         RichText::new("A free, open source clipping software.")
             .size(14.0)
             .color(lighten(ACCENT, 62)),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(format!(
+            "{} · v{}",
+            platform::EDITION_NAME,
+            env!("CARGO_PKG_VERSION")
+        ))
+        .size(12.0)
+        .color(DIM),
     );
     ui.add_space(6.0);
     ui.add(

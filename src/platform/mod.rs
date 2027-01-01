@@ -12,6 +12,15 @@ use std::sync::Arc;
 /// the idle repaint cadence.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
+/// Release edition name shown in the title bar, welcome screen, About card
+/// and selftest banner. The Windows build ships as Star Edition and the Linux
+/// build as Jeremy Version.
+pub const EDITION_NAME: &str = if cfg!(windows) {
+    "Star Edition"
+} else {
+    "Jeremy Version"
+};
+
 /// Frame source pumped into FFmpeg's stdin (Wayland portal capture). Workers
 /// start on `attach` and stop on `stop`, which must run once the ffmpeg child
 /// has exited or been killed.

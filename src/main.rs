@@ -31,7 +31,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([980.0, 660.0])
-            .with_title("Starry")
+            .with_title(format!("Starry — {}", platform::EDITION_NAME))
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };

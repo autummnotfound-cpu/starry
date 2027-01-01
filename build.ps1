@@ -22,20 +22,26 @@ Copy-Item (Join-Path $root "target\release\Starry.exe") (Join-Path $dist "Starry
 
 $release = Join-Path $root "target\release"
 $lic = Join-Path (Split-Path -Parent $FfmpegBin) "LICENSE"
-foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "ffplay.exe")) {
-    $src = Join-Path $FfmpegBin $name
-    if (-not (Test-Path $src)) { throw "Missing $src (set FFMPEG_BIN or -FfmpegBin to an FFmpeg bin folder)" }
-    # Also drop them beside the cargo binary so running target\release\Starry.exe works outside dist.
-    Copy-Item $src (Join-Path $dist $name) -Force
-    Copy-Item $src (Join-Path $release $name) -Force
+# Slim package: only ffmpeg.exe ships beside Starry.exe. Clip playback falls back
+# to the system player, and the selftest verifies streams with ffmpeg itself.
+foreach ($stale in @("ffprobe.exe", "ffplay.exe", "Starry-Setup.zip")) {
+    foreach ($dir in @($dist, $release, (Join-Path $root "dist"))) {
+        $p = Join-Path $dir $stale
+        if (Test-Path $p) { Remove-Item $p -Force }
+    }
 }
+$src = Join-Path $FfmpegBin "ffmpeg.exe"
+if (-not (Test-Path $src)) { throw "Missing $src (set FFMPEG_BIN or -FfmpegBin to an FFmpeg bin folder)" }
+# Also drop it beside the cargo binary so running target\release\Starry.exe works outside dist.
+Copy-Item $src (Join-Path $dist "ffmpeg.exe") -Force
+Copy-Item $src (Join-Path $release "ffmpeg.exe") -Force
 if (Test-Path $lic) {
     Copy-Item $lic (Join-Path $dist "FFMPEG-LICENSE.txt") -Force
     Copy-Item $lic (Join-Path $release "FFMPEG-LICENSE.txt") -Force
 }
 
 # Zip the folder so it can be handed over as one file (clean first-run state; no user config inside).
-$zip = Join-Path $root "dist\Starry-Setup.zip"
+$zip = Join-Path $root "dist\Starry-Star-Edition-Setup.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $zip -CompressionLevel Optimal
 Write-Host "Zipped $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 1)) MB)"

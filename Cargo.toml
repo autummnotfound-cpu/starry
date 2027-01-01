@@ -1,6 +1,6 @@
 [package]
 name = "starry"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "Starry - 1080p60 instant replay clipper"
 license = "MIT"
@@ -49,7 +49,8 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 futures-util = "0.3"
 
 [profile.release]
-opt-level = 2
+opt-level = "z"
 strip = true
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
+panic = "abort"

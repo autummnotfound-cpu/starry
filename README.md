@@ -1,6 +1,13 @@
 # Starry
 
-1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player.
+1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player. Windows builds as **Star Edition**; Linux builds as **Jeremy Version**.
+
+## What's new in v1.5.0
+
+- **Editions**: the Windows build is **Star Edition** and the Linux build is **Jeremy Version**. The edition shows in the window title, welcome screen, sidebar, wizard footer, About card and diagnostics, tray tooltip, and selftest banner.
+- **Slimmer Windows package**: the zip now ships only `Starry.exe`, `ffmpeg.exe` and the FFmpeg license. `ffplay.exe` and `ffprobe.exe` are gone: clip playback uses the bundled `ffplay` when present and otherwise opens the clip in the system player (already the fallback path), and `--selftest` verifies streams with FFmpeg's own decode/stream report when `ffprobe` is absent. `Starry-Star-Edition-Setup.zip` drops from 124.6 MB to 40.4 MB and the extracted folder from 339 MB to 109 MB.
+- **Smaller binary**: release profile now uses `opt-level = "z"`, fat LTO, one codegen unit and `panic = "abort"`. `Starry.exe` drops from 5.8 MB to 3.6 MB, idle working set is ~10 MB.
+- **Artifact names**: `Starry-Star-Edition-Setup.zip` (Windows) and `Starry-Jeremy-Version-Linux-x86_64.tar.gz` (Linux).
 
 ## What's new in v1.4.0
 
@@ -43,13 +50,13 @@
 
 ### Windows
 
-Unzip `Starry-Setup.zip` and run `Starry.exe`. The folder is self-contained: `Starry.exe` plus `ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`. No installer.
+Unzip `Starry-Star-Edition-Setup.zip` and run `Starry.exe`. The folder is self-contained: `Starry.exe` plus `ffmpeg.exe` and `FFMPEG-LICENSE.txt`. No installer. Clips play in the system's default player (if you also drop an `ffplay.exe` beside `Starry.exe`, it is used for the built-in preview window instead).
 
 **Requirements:** Windows 10/11 (64-bit), a GPU with a working H.264 encoder (AMD AMF, NVIDIA NVENC, Intel QSV) or a fast CPU for the `libx264` fallback. Capture uses Desktop Duplication.
 
 ### Linux
 
-Download `Starry-Linux-x86_64.tar.gz`, unpack, and run `./Starry/Starry`. Starry does not bundle FFmpeg on Linux; install it from your distro (or point `STARRY_FFMPEG` at a binary, or set the path in Settings).
+Download `Starry-Jeremy-Version-Linux-x86_64.tar.gz`, unpack, and run `./Starry/Starry`. Starry does not bundle FFmpeg on Linux; install it from your distro (or point `STARRY_FFMPEG` at a binary, or set the path in Settings).
 
 Runtime packages (Debian/Ubuntu names):
 
@@ -100,7 +107,7 @@ Linux specifics:
 - **Desktop entry:** `starry.desktop` is included in the tarball if you want a launcher icon.
 - **CPU / RAM chips** are read from `/proc`.
 - **Low idle wakeups**: the hotkey thread blocks in `poll(2)` and wakes only on X events or commands; the UI repaints at 2 fps when idle and 30 fps only while recording, testing, or animating.
-- `./Starry --selftest` runs a headless end-to-end check (capture, loopback audio, clip save, long recording, ffprobe validation) and logs to `$TMPDIR/starry-selftest.log`.
+- `./Starry --selftest` runs a headless end-to-end check (capture, loopback audio, clip save, long recording, stream validation via ffprobe or FFmpeg's own report) and logs to `$TMPDIR/starry-selftest.log`.
 
 ## First run
 
@@ -143,10 +150,10 @@ Requires Rust (stable). Windows needs the GNU or MSVC toolchain plus a linker, a
 cargo build --release
 ```
 
-- **Windows package:** `powershell -ExecutionPolicy Bypass -File .\build.ps1` (set `FFMPEG_BIN` or `-FfmpegBin` if FFmpeg isn't at the default path). It refreshes `dist\Starry\` and `dist\Starry-Setup.zip`.
-- **Linux package:** `bash build-linux.sh` on a Linux host with `pkg-config`, `libgtk-3-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, `libwayland-dev`, `libpipewire-0.3-dev`, `libspa-0.2-dev`, `clang`, `libclang-dev`. Output: `dist/Starry-Linux-x86_64.tar.gz`.
+- **Windows package:** `powershell -ExecutionPolicy Bypass -File .\build.ps1` (set `FFMPEG_BIN` or `-FfmpegBin` if FFmpeg isn't at the default path). It refreshes `dist\Starry\` and `dist\Starry-Star-Edition-Setup.zip`.
+- **Linux package:** `bash build-linux.sh` on a Linux host with `pkg-config`, `libgtk-3-dev`, `libxkbcommon-dev`, `libx11-dev`, `libxcb1-dev`, `libwayland-dev`, `libpipewire-0.3-dev`, `libspa-0.2-dev`, `clang`, `libclang-dev`. Output: `dist/Starry-Jeremy-Version-Linux-x86_64.tar.gz`.
 - **CI:** pushing a `v*` tag runs the unit tests (`cargo test --release --locked`), builds the Linux tarball on `ubuntu-24.04`, and attaches it to that GitHub release (`.github/workflows/release.yml`). It can also be run manually for an existing tag.
-- **Selftest:** `Starry.exe --selftest` (Windows) or `./Starry --selftest` (Linux). Needs FFmpeg/ffprobe on PATH or configured; exits 0 on pass.
+- **Selftest:** `Starry.exe --selftest` (Windows) or `./Starry --selftest` (Linux). Needs FFmpeg on PATH or configured (`ffprobe` optional; FFmpeg's stream report is used when it is absent); exits 0 on pass.
 
 ## Notes
 
