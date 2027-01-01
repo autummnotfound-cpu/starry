@@ -690,6 +690,11 @@ impl StarryApp {
         let Some(mut w) = self.wizard.take() else {
             return;
         };
+        // Displays can disappear while the wizard is open; keep the picker valid.
+        let max_mon = monitor_count().saturating_sub(1);
+        if w.monitor > max_mon {
+            w.monitor = max_mon;
+        }
         let encoder_now = match &*self.probe.lock().unwrap() {
             ProbeState::Done(e) => Some(e.clone()),
             _ => None,
@@ -1008,6 +1013,9 @@ impl StarryApp {
         self.capture_starting = true;
         self.capture_gen = self.capture_gen.wrapping_add(1);
         let gen = self.capture_gen;
+        // A saved config can name a display that is no longer attached (docked
+        // laptop, unplugged monitor); fall back to the last one present.
+        self.cfg.monitor = self.cfg.monitor.min(monitor_count().saturating_sub(1));
         let monitor = self.cfg.monitor;
         let bitrate = self.cfg.bitrate_mbps;
         let keep = self.cfg.keep_segments;
@@ -1277,7 +1285,9 @@ impl StarryApp {
     // -------------------------------------------------------------- settings / wizard
 
     fn open_wizard(&mut self) {
-        self.wizard = Some(Wizard::from_config(&self.cfg));
+        let mut w = Wizard::from_config(&self.cfg);
+        w.monitor = w.monitor.min(monitor_count().saturating_sub(1));
+        self.wizard = Some(w);
     }
 
     fn apply_settings(&mut self) {
@@ -1633,6 +1643,12 @@ impl StarryApp {
                             .size(10.5)
                             .color(DIM),
                     );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Starry ; clipping is life")
+                            .size(10.5)
+                            .color(MUTED),
+                    );
                     ui.add_space(10.0);
                     let (txt, dot, sub) = if capturing {
                         let tag = if enc.is_empty() {
@@ -1756,7 +1772,7 @@ impl StarryApp {
                 }
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(4.0);
 
         // Clip tiles
         let gap = 12.0;
@@ -1795,7 +1811,7 @@ impl StarryApp {
                     ("Starting capture…".to_string(), AMBER)
                 };
                 if clip_tile(
-                    ui, tile_w, 108.0, &num, &title, &key, fill, ready, progress, &sub, tone,
+                    ui, tile_w, 96.0, &num, &title, &key, fill, ready, progress, &sub, tone,
                 ) {
                     clip_action = Some((secs, kind));
                 }
@@ -1804,7 +1820,7 @@ impl StarryApp {
         if let Some((secs, kind)) = clip_action {
             self.save_clip(secs, &kind);
         }
-        ui.add_space(12.0);
+        ui.add_space(4.0);
 
         // Long recording card
         {
@@ -1827,7 +1843,7 @@ impl StarryApp {
                 .fill(rec_fill)
                 .stroke(Stroke::new(1.0_f32, rec_stroke))
                 .corner_radius(CornerRadius::same(16))
-                .inner_margin(Margin::same(14))
+                .inner_margin(Margin::same(10))
                 .shadow(card_shadow())
                 .show(ui, |ui| {
                     let desc = if rec_pending {
@@ -1841,12 +1857,12 @@ impl StarryApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let (ir, _) =
-                            ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+                            ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
                         let icol = if rec_active { RED } else { VIOLET };
-                        ui.painter().circle_filled(ir.center(), 20.0, tint(icol, 46));
+                        ui.painter().circle_filled(ir.center(), 18.0, tint(icol, 46));
                         ui.painter().circle_stroke(
                             ir.center(),
-                            19.5,
+                            17.5,
                             Stroke::new(1.0_f32, tint(icol, 140)),
                         );
                         if rec_active {
@@ -1892,7 +1908,7 @@ impl StarryApp {
                                     Btn::Danger,
                                     !rec_pending,
                                     0.0,
-                                    38.0,
+                                    34.0,
                                 )
                                 .clicked()
                                 {
@@ -1906,7 +1922,7 @@ impl StarryApp {
                                     Btn::Violet,
                                     can_start,
                                     0.0,
-                                    38.0,
+                                    34.0,
                                 )
                                 .clicked()
                                 {
@@ -1931,14 +1947,16 @@ impl StarryApp {
         }
 
         // Recent captures strip: newest saved clips at a glance, click to play.
-        let recent: Vec<ClipEntry> = self.clips.iter().take(6).cloned().collect();
+        // Three compact cards keep Home on one screen at 1180×760; the Clips
+        // page holds the full library.
+        let recent: Vec<ClipEntry> = self.clips.iter().take(3).cloned().collect();
         if !recent.is_empty() {
             for entry in &recent {
                 self.ensure_thumbnail(entry);
             }
             let mut play_recent: Option<ClipEntry> = None;
             let mut view_all = false;
-            ui.add_space(14.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 section_title(ui, "Recent captures");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1947,15 +1965,13 @@ impl StarryApp {
                     }
                 });
             });
-            ui.add_space(8.0);
-            let gap = 10.0;
+            ui.add_space(6.0);
+            let gap = 12.0;
             let avail = ui.available_width();
-            let slot_w = ((avail - gap * 2.0) / 3.0).floor().max(150.0);
-            let thumb_w = slot_w - 14.0;
-            let thumb_h = thumb_w * 9.0 / 16.0;
-            let slot_h = thumb_h + 14.0 + 40.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+            let slot_w = ((avail - gap * 2.0) / 3.0).floor().max(180.0);
+            let slot_h = 66.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 for entry in &recent {
                     let tex = match self.thumbs.get(&entry.path) {
                         Some(ThumbState::Ready(t)) => Some(t.clone()),
@@ -1967,20 +1983,20 @@ impl StarryApp {
                         ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let hover = resp.hovered();
-                    let p = ui.painter_at(rect.expand(10.0));
+                    let p = ui.painter_at(rect.expand(8.0));
                     p.rect_filled(
-                        rect.translate(Vec2::new(0.0, 5.0)).expand(1.0),
-                        CornerRadius::same(14),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 62),
+                        rect.translate(Vec2::new(0.0, 4.0)).expand(1.0),
+                        CornerRadius::same(13),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 58),
                     );
                     p.rect_filled(
                         rect,
-                        CornerRadius::same(13),
+                        CornerRadius::same(12),
                         if hover { CARD_HI } else { CARD },
                     );
                     p.rect_stroke(
                         rect,
-                        CornerRadius::same(13),
+                        CornerRadius::same(12),
                         Stroke::new(
                             1.0_f32,
                             if hover { tint(ACCENT, 190) } else { BORDER },
@@ -1988,17 +2004,16 @@ impl StarryApp {
                         egui::StrokeKind::Inside,
                     );
                     let thumb_rect = egui::Rect::from_min_size(
-                        rect.min + Vec2::new(7.0, 7.0),
-                        Vec2::new(thumb_w, thumb_h),
+                        rect.min + Vec2::new(6.0, 6.0),
+                        Vec2::new(96.0, 54.0),
                     );
                     if let Some(t) = &tex {
                         paint_thumb(ui, thumb_rect, t, kind_col, &short);
                     } else {
-                        let p = ui.painter_at(rect);
-                        p.rect_filled(thumb_rect, CornerRadius::same(9), tint(kind_col, 44));
+                        p.rect_filled(thumb_rect, CornerRadius::same(10), tint(kind_col, 44));
                         p.rect_stroke(
                             thumb_rect,
-                            CornerRadius::same(9),
+                            CornerRadius::same(10),
                             Stroke::new(1.0_f32, tint(kind_col, 150)),
                             egui::StrokeKind::Inside,
                         );
@@ -2006,30 +2021,41 @@ impl StarryApp {
                             thumb_rect.center(),
                             Align2::CENTER_CENTER,
                             &short,
-                            FontId::new(15.0, semibold_family()),
+                            FontId::new(13.0, semibold_family()),
                             lighten(kind_col, 96),
                         );
                     }
-                    let p = ui.painter_at(rect);
-                    let name_y = thumb_rect.bottom() + 8.0;
+                    let tx = rect.left() + 112.0;
+                    let text_w = (rect.right() - 10.0 - tx).max(40.0);
+                    let name_font = FontId::new(11.8, semibold_family());
                     p.text(
-                        egui::pos2(rect.left() + 11.0, name_y),
-                        Align2::LEFT_TOP,
-                        &entry.meta.file_name,
-                        FontId::new(11.8, semibold_family()),
+                        egui::pos2(tx, rect.top() + 13.0),
+                        Align2::LEFT_CENTER,
+                        elide_text(&p, &entry.meta.file_name, &name_font, text_w),
+                        name_font,
                         TEXT,
                     );
+                    let meta = format!(
+                        "{} · {} · {}",
+                        kind_label(&entry.meta.kind),
+                        format_duration(entry.meta.duration_secs),
+                        format_size(entry.meta.size_bytes)
+                    );
+                    let meta_font = FontId::proportional(10.5);
                     p.text(
-                        egui::pos2(rect.left() + 11.0, name_y + 16.0),
-                        Align2::LEFT_TOP,
-                        format!(
-                            "{} · {} · {}",
-                            kind_label(&entry.meta.kind),
-                            format_duration(entry.meta.duration_secs),
-                            format_size(entry.meta.size_bytes)
-                        ),
-                        FontId::new(10.5, FontFamily::Proportional),
+                        egui::pos2(tx, rect.top() + 34.0),
+                        Align2::LEFT_CENTER,
+                        elide_text(&p, &meta, &meta_font, text_w),
+                        meta_font,
                         MUTED,
+                    );
+                    let saved_font = FontId::proportional(10.0);
+                    p.text(
+                        egui::pos2(tx, rect.top() + 51.0),
+                        Align2::LEFT_CENTER,
+                        "MP4 · click to play",
+                        saved_font,
+                        DIM,
                     );
                     if resp.clicked() {
                         play_recent = Some(entry.clone());
@@ -2102,7 +2128,7 @@ impl StarryApp {
             self.page = Page::Settings;
         }
 
-        ui.add_space(12.0);
+        ui.add_space(4.0);
 
         // Status + hotkeys cards
         let m = self.metrics;
@@ -2119,59 +2145,53 @@ impl StarryApp {
         ui.columns(2, |cols| {
             card(&mut cols[0], |ui| {
                 section_title(ui, "Capture status");
-                ui.spacing_mut().item_spacing.y = 6.5;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 kv(ui, "Encoder", &encoder_line);
                 kv(ui, "Format", "1920×1080 · 60 fps · H.264");
-                kv(
-                    ui,
-                    "Display",
-                    &format!("{} of {}", monitor_label(cfg.monitor), monitor_count()),
-                );
+                kv(ui, "Display", &display_summary(cfg.monitor));
                 kv(ui, "Bitrate", &format!("{} Mbps CBR", cfg.bitrate_mbps));
                 kv(ui, "Replay buffer", &format!("{} s on disk", cfg.keep_segments));
                 kv(ui, "Desktop audio", &audio_line);
-                kv(
-                    ui,
-                    "CPU",
-                    &format!("{:.1}% (Starry + ffmpeg, all cores)", m.cpu_pct),
+                let usage = format!(
+                    "{:.1}% CPU · {:.0} MB RAM",
+                    m.cpu_pct,
+                    m.total_ram_mb()
                 );
-                kv(
-                    ui,
-                    "Memory",
-                    &format!(
-                        "{:.0} MB (Starry {:.0} + ffmpeg {:.0})",
-                        m.total_ram_mb(),
-                        m.own_ram_mb,
-                        m.ffmpeg_ram_mb
-                    ),
+                let usage_detail = format!(
+                    "Starry {:.0} MB + FFmpeg {:.0} MB. CPU is averaged across all cores.",
+                    m.own_ram_mb, m.ffmpeg_ram_mb
                 );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, _) =
+                        ui.allocate_exact_size(Vec2::new(94.0, 17.0), egui::Sense::hover());
+                    ui.painter().text(
+                        r.left_center(),
+                        Align2::LEFT_CENTER,
+                        "Usage",
+                        FontId::proportional(12.3),
+                        MUTED,
+                    );
+                    ui.add(egui::Label::new(label_semibold(12.3, TEXT, &usage)).truncate())
+                        .on_hover_text(usage_detail);
+                });
             });
             card(&mut cols[1], |ui| {
                 section_title(ui, "Hotkeys");
+                ui.spacing_mut().item_spacing.y = 2.0;
                 hotkey_rows(ui, &hk, &cfg);
-                ui.add_space(12.0);
+                ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is minimized or in the background.",
+                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is minimized. Audio records speaker loopback — no microphone.",
                         )
-                        .size(12.0)
+                        .size(11.5)
                         .color(MUTED),
                     )
                     .wrap(),
                 );
             });
-        });
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 2.5, DIM);
-            ui.label(
-                RichText::new("Audio records what your speakers play through system loopback. Microphones are not recorded.")
-                    .size(11.5)
-                    .color(DIM),
-            );
         });
     }
 
@@ -2354,7 +2374,7 @@ impl StarryApp {
                 ui.add_space(6.0);
                 egui::ComboBox::from_id_salt("set_monitor")
                     .selected_text(monitor_label(self.cfg.monitor))
-                    .width(170.0)
+                    .width(200.0)
                     .show_ui(ui, |ui| {
                         for i in 0..mon_count {
                             ui.selectable_value(&mut self.cfg.monitor, i, monitor_label(i));
@@ -2593,6 +2613,12 @@ impl StarryApp {
         let mut open_config = false;
         card(ui, |ui| {
             section_title(ui, "About & setup");
+            ui.label(
+                RichText::new("Starry ; clipping is life")
+                    .size(12.5)
+                    .color(lighten(ACCENT, 62)),
+            );
+            ui.add_space(6.0);
             kv(ui, "Version", version);
             kv(ui, "Platform", platform::PLATFORM_NAME);
             kv(ui, "Format", "1920×1080 · 60 fps · H.264 + AAC");
@@ -2692,106 +2718,131 @@ impl StarryApp {
         let hk_status = self.hotkey_status.lock().map(|s| s.clone()).unwrap_or_default();
         let session_warn = session_warning();
 
+        // Fixed-height frame: the card body takes whatever height is left after
+        // the brand row, footer and tagline, and scrolls inside itself, so the
+        // footer never leaves the window at the default 1180×760 size.
+        // egui adds item_spacing (8 px) after every widget, so the chrome below
+        // counts those gaps explicitly: top pad + brand row 40 + spacing 8 +
+        // gap 10 + card border/margin top 19 + stepper 54 + spacing 8 + gap 12 +
+        // spacing 8 after the body + gap 12 + footer 44 + card margin/border 19
+        // + spacing 8 + gap 8 + tagline 15 + bottom slack 6 = 271 + top pad.
+        let view = ctx.screen_rect();
+        let card_w = (view.width() - 48.0).clamp(360.0, 760.0);
+        let side = ((view.width() - card_w) * 0.5).max(12.0);
+        let top_pad = ((view.height() - 760.0) * 0.30).clamp(6.0, 48.0);
+        // A warning banner adds its own row plus 20 px of gaps; the error box
+        // adds a frame plus 20 px of gaps (two lines once it passes ~96 chars).
+        let warn_h = if session_warn.is_some() { 78.0 } else { 0.0 };
+        let error_h = match &w.error {
+            Some(e) => 20.0 + if e.chars().count() > 96 { 57.0 } else { 40.0 },
+            None => 0.0,
+        };
+        let fixed = top_pad + 271.0 + warn_h + error_h;
+        let body_h = (view.height() - fixed).max(300.0);
+        let inner_w = (card_w - 60.0).max(200.0);
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
             .show(ctx, |ui| {
                 paint_background(ui);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let rect = ui.max_rect();
-                        let card_w = (rect.width() - 48.0).clamp(360.0, 760.0);
-                        let side = ((rect.width() - card_w) * 0.5).max(12.0);
-                        // Measure the window, not the scrollable content (which reports an unbounded height).
-                        let view_h = ctx.screen_rect().height();
-                        let top_pad = ((view_h - 760.0) * 0.30).clamp(10.0, 48.0);
-                        ui.add_space(top_pad);
-                        ui.horizontal(|ui| {
-                            ui.add_space(side);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(card_w, 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    // Brand row above the card
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 11.0;
-                                        let (r, _) = ui.allocate_exact_size(
-                                            Vec2::splat(38.0),
-                                            egui::Sense::hover(),
+                ui.add_space(top_pad);
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(card_w, (view.height() - top_pad).max(0.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            // Brand row above the card
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 11.0;
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::splat(38.0),
+                                    egui::Sense::hover(),
+                                );
+                                paint_logo_badge(ui.painter(), r);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(label_semibold(18.0, TEXT, "STARRY"));
+                                    ui.label(
+                                        RichText::new(if rerun {
+                                            "Setup wizard"
+                                        } else {
+                                            "First-time setup"
+                                        })
+                                        .size(11.0)
+                                        .color(MUTED),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if rerun
+                                            && button_ex(ui, "Close", Btn::Ghost, true, 78.0, 32.0)
+                                                .clicked()
+                                        {
+                                            cancelled = true;
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Step {} of 5",
+                                                w.step + 1
+                                            ))
+                                            .size(11.5)
+                                            .color(DIM),
                                         );
-                                        paint_logo_badge(ui.painter(), r);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.label(label_semibold(18.0, TEXT, "STARRY"));
-                                            ui.label(
-                                                RichText::new(if rerun {
-                                                    "Setup wizard"
-                                                } else {
-                                                    "First-time setup"
-                                                })
-                                                .size(11.0)
-                                                .color(MUTED),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if rerun
-                                                    && button_ex(ui, "Close", Btn::Ghost, true, 78.0, 32.0)
-                                                        .clicked()
-                                                {
-                                                    cancelled = true;
-                                                }
-                                                ui.add_space(4.0);
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Step {} of 5",
-                                                        w.step + 1
-                                                    ))
-                                                    .size(11.5)
-                                                    .color(DIM),
-                                                );
-                                            },
-                                        );
-                                    });
+                                    },
+                                );
+                            });
+                            ui.add_space(10.0);
+
+                            Frame::new()
+                                .fill(Color32::from_rgb(13, 19, 39))
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .corner_radius(CornerRadius::same(22))
+                                .inner_margin(Margin::symmetric(30, 18))
+                                .shadow(egui::epaint::Shadow {
+                                    offset: [0, 14],
+                                    blur: 44,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_w);
+                                    paint_stepper(ui, inner_w, w.step);
+                                    if let Some(warn) = &session_warn {
+                                        ui.add_space(12.0);
+                                        warning_banner(ui, inner_w, warn);
+                                    }
                                     ui.add_space(12.0);
 
-                                    let inner_w = (card_w - 60.0).max(200.0);
-                                    Frame::new()
-                                        .fill(Color32::from_rgb(13, 19, 39))
-                                        .stroke(Stroke::new(1.0_f32, BORDER))
-                                        .corner_radius(CornerRadius::same(22))
-                                        .inner_margin(Margin::symmetric(30, 26))
-                                        .shadow(egui::epaint::Shadow {
-                                            offset: [0, 14],
-                                            blur: 44,
-                                            spread: 0,
-                                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-                                        })
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(inner_w);
-                                            paint_stepper(ui, inner_w, w.step);
-                                            if let Some(warn) = &session_warn {
-                                                ui.add_space(12.0);
-                                                warning_banner(ui, inner_w, warn);
-                                            }
-                                            ui.add_space(20.0);
-                                            let fade = (w.step_at.elapsed().as_secs_f32() / 0.22)
-                                                .clamp(0.0, 1.0);
-                                            let eased = 1.0 - (1.0 - fade).powi(3);
+                                    let fade = (w.step_at.elapsed().as_secs_f32() / 0.22)
+                                        .clamp(0.0, 1.0);
+                                    let eased = 1.0 - (1.0 - fade).powi(3);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner_w, body_h),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_min_height(body_h);
+                                            ui.set_max_height(body_h);
                                             ui.scope(|ui| {
                                                 ui.multiply_opacity(0.25 + 0.75 * eased);
-                                                ui.add_space((1.0 - eased) * 10.0);
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(inner_w, 0.0),
-                                                    egui::Layout::top_down(egui::Align::Min),
-                                                    |ui| {
-                                                        ui.set_min_height(334.0);
-                                                        match w.step {
-                                                            0 => wizard_welcome(ui, inner_w, &w),
+                                                let step = w.step;
+                                                // Keyed per step so every step opens at the top.
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt(("wizard_body", step))
+                                                    .auto_shrink([false, false])
+                                                    .max_height(body_h)
+                                                    .show(ui, |ui| {
+                                                        // Leave room for the scrollbar so
+                                                        // it never covers the right edge.
+                                                        let content_w = (inner_w - 10.0).max(120.0);
+                                                        ui.set_width(content_w);
+                                                        match step {
+                                                            0 => wizard_welcome(ui, content_w, &w),
                                                             1 => wizard_capture(
                                                                 ui,
-                                                                inner_w,
+                                                                content_w,
                                                                 &mut w,
                                                                 &probe_state,
                                                                 &ff_found,
@@ -2800,129 +2851,126 @@ impl StarryApp {
                                                             ),
                                                             2 => wizard_clips(
                                                                 ui,
-                                                                inner_w,
+                                                                content_w,
                                                                 &mut w,
                                                                 &mut self.chord_capture,
                                                                 &hk_status,
                                                             ),
                                                             3 => wizard_folder(
                                                                 ui,
-                                                                inner_w,
+                                                                content_w,
                                                                 &mut w,
                                                                 &mut browse,
                                                                 &mut use_default,
                                                             ),
                                                             _ => wizard_ready(
                                                                 ui,
-                                                                inner_w,
+                                                                content_w,
                                                                 &mut w,
                                                                 &probe_state,
                                                                 &audio_st,
                                                                 keep_segments,
                                                             ),
                                                         }
-                                                    },
-                                                );
-                                            });
-
-                                            if let Some(err) = &w.error {
-                                                ui.add_space(12.0);
-                                                Frame::new()
-                                                    .fill(Color32::from_rgb(46, 22, 35))
-                                                    .stroke(Stroke::new(1.0_f32, tint(RED, 130)))
-                                                    .corner_radius(CornerRadius::same(12))
-                                                    .inner_margin(Margin::symmetric(14, 10))
-                                                    .show(ui, |ui| {
-                                                        ui.set_min_width((inner_w - 30.0).max(80.0));
-                                                        ui.horizontal(|ui| {
-                                                            let (r, _) = ui.allocate_exact_size(
-                                                                Vec2::splat(8.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                            ui.painter().circle_filled(
-                                                                r.center(),
-                                                                4.0,
-                                                                RED,
-                                                            );
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(err)
-                                                                        .size(12.5)
-                                                                        .color(TEXT),
-                                                                )
-                                                                .wrap(),
-                                                            );
-                                                        });
                                                     });
-                                            }
+                                            });
+                                        },
+                                    );
 
-                                            ui.add_space(20.0);
-                                            ui.horizontal(|ui| {
+                                    if let Some(err) = &w.error {
+                                        ui.add_space(12.0);
+                                        Frame::new()
+                                            .fill(Color32::from_rgb(46, 22, 35))
+                                            .stroke(Stroke::new(1.0_f32, tint(RED, 130)))
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(Margin::symmetric(14, 10))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width((inner_w - 30.0).max(80.0));
+                                                ui.horizontal(|ui| {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(8.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        r.center(),
+                                                        4.0,
+                                                        RED,
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err)
+                                                                .size(12.5)
+                                                                .color(TEXT),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                            });
+                                    }
+
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        if button_ex(
+                                            ui,
+                                            "Back",
+                                            Btn::Ghost,
+                                            w.step > 0,
+                                            108.0,
+                                            44.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            back = true;
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let label = match w.step {
+                                                    0 => "Get started",
+                                                    1 | 2 | 3 => "Continue",
+                                                    _ => "Start Starry",
+                                                };
+                                                // Do not let the user leave a step while its
+                                                // background work is still running.
+                                                let busy_blocking = (w.step == 1
+                                                    && matches!(w.test, CaptureTestState::Running))
+                                                    || (w.step == 3 && w.folder_busy());
                                                 if button_ex(
                                                     ui,
-                                                    "Back",
-                                                    Btn::Ghost,
-                                                    w.step > 0,
-                                                    108.0,
+                                                    label,
+                                                    Btn::Primary,
+                                                    !busy_blocking,
+                                                    178.0,
                                                     44.0,
                                                 )
                                                 .clicked()
                                                 {
-                                                    back = true;
+                                                    if w.step >= 4 {
+                                                        finish = true;
+                                                    } else {
+                                                        next = true;
+                                                    }
                                                 }
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        let label = match w.step {
-                                                            0 => "Get started",
-                                                            1 | 2 | 3 => "Continue",
-                                                            _ => "Start Starry",
-                                                        };
-                                                        // Do not let the user leave a step while its
-                                                        // background work is still running.
-                                                        let busy_blocking = (w.step == 1
-                                                            && matches!(w.test, CaptureTestState::Running))
-                                                            || (w.step == 3 && w.folder_busy());
-                                                        if button_ex(
-                                                            ui,
-                                                            label,
-                                                            Btn::Primary,
-                                                            !busy_blocking,
-                                                            178.0,
-                                                            44.0,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            if w.step >= 4 {
-                                                                finish = true;
-                                                            } else {
-                                                                next = true;
-                                                            }
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        });
-
-                                    ui.add_space(16.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new(
-                                                concat!(
-                                                    "Starry v",
-                                                    env!("CARGO_PKG_VERSION"),
-                                                    " · 1080p60 instant replay · clips save as standard MP4 files"
-                                                ),
-                                            )
-                                            .size(11.0)
-                                            .color(DIM),
+                                            },
                                         );
                                     });
-                                    ui.add_space(12.0);
-                                },
-                            );
-                        });
-                    });
+                                });
+
+                            ui.add_space(8.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(concat!(
+                                        "Starry v",
+                                        env!("CARGO_PKG_VERSION"),
+                                        " ; clipping is life ; 1080p60 instant replay ; clips save as standard MP4 files"
+                                    ))
+                                    .size(11.0)
+                                    .color(DIM),
+                                );
+                            });
+                        },
+                    );
+                });
             });
 
         if browse {
@@ -3007,7 +3055,7 @@ impl eframe::App for StarryApp {
                     paint_background(ui);
                     let page = self.page;
                     Frame::new()
-                        .inner_margin(Margin::symmetric(28, 18))
+                        .inner_margin(Margin::symmetric(28, 14))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
                                 .auto_shrink([false, false])
@@ -3340,10 +3388,10 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::same(18))
+        .inner_margin(Margin::same(16))
         .shadow(card_shadow())
         .show(ui, |ui| {
-            ui.set_min_width((w - 38.0).max(80.0));
+            ui.set_min_width((w - 34.0).max(80.0));
             add(ui);
         });
 }
@@ -3355,22 +3403,34 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
         paint_gradient_rect(ui.painter(), r, CornerRadius::same(2), ACCENT, VIOLET, true);
         ui.label(label_semibold(11.0, MUTED, &text.to_uppercase()));
     });
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 }
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::new(94.0, 17.0), egui::Sense::hover());
-        ui.painter().text(
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            k,
-            FontId::proportional(12.3),
-            MUTED,
-        );
-        ui.add(egui::Label::new(label_semibold(12.3, TEXT, v)).truncate());
-    });
+    // Painted at a fixed 17 px row so the card height is deterministic and
+    // the value can be elided to the column instead of wrapping.
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 17.0),
+        egui::Sense::hover(),
+    );
+    let p = ui.painter_at(rect);
+    p.text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        k,
+        FontId::proportional(12.3),
+        MUTED,
+    );
+    let vf = FontId::new(12.3, semibold_family());
+    let max_w = (rect.width() - 102.0).max(20.0);
+    let shown = elide_text(&p, v, &vf, max_w);
+    p.text(
+        egui::pos2(rect.left() + 102.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        shown,
+        vf,
+        TEXT,
+    );
 }
 
 fn hotkey_rows(ui: &mut egui::Ui, st: &HotkeyStatus, cfg: &Config) {
@@ -3402,7 +3462,7 @@ fn hotkey_rows(ui: &mut egui::Ui, st: &HotkeyStatus, cfg: &Config) {
             chord
         };
         let (rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 32.0),
+            Vec2::new(ui.available_width(), 26.0),
             egui::Sense::hover(),
         );
         let p = ui.painter_at(rect);
@@ -3563,7 +3623,6 @@ fn button_ex(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), sense);
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
-
     let mut glow: Option<(Color32, u8)> = None;
     // (top fill, bottom fill, border, label)
     let (fill_top, fill_bot, border, txt) = match kind {
@@ -3996,6 +4055,33 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
     p.circle_filled(knob + Vec2::new(0.0, 1.2), 8.5, tint(Color32::BLACK, 70));
     p.circle_filled(knob, 8.5, Color32::WHITE);
     changed
+}
+
+/// Shortens `text` with a trailing ellipsis until it fits `max_w` at `font`,
+/// for compact cards where the opened card uses custom painting instead of
+/// layout widgets. Returns the original string untouched when it already fits.
+fn elide_text(p: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {
+    if p.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= max_w
+    {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while n > 1 {
+        n -= 1;
+        let cand: String = chars[..n].iter().collect::<String>() + "…";
+        if p.layout_no_wrap(cand.clone(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_w
+        {
+            return cand;
+        }
+    }
+    "…".into()
 }
 
 /// Paints the clip's decoded thumbnail in `rect` with rounded corners and a
@@ -4619,6 +4705,12 @@ fn wizard_welcome(ui: &mut egui::Ui, inner_w: f32, w: &Wizard) {
     ui.add_space(4.0);
     ui.label(label_semibold(27.0, TEXT, "Welcome to Starry"));
     ui.add_space(4.0);
+    ui.label(
+        RichText::new("A free, open source clipping software.")
+            .size(14.0)
+            .color(lighten(ACCENT, 62)),
+    );
+    ui.add_space(6.0);
     ui.add(
         egui::Label::new(
             RichText::new(
@@ -4720,7 +4812,7 @@ fn wizard_capture(
     start_test: &mut bool,
 ) {
     ui.label(label_semibold(22.0, TEXT, "Capture & audio"));
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.add(
         egui::Label::new(
             RichText::new(
@@ -4731,13 +4823,13 @@ fn wizard_capture(
         )
         .wrap(),
     );
-    ui.add_space(16.0);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.label(label_semibold(12.5, MUTED, "Display"));
         ui.add_space(4.0);
         egui::ComboBox::from_id_salt("wiz_monitor")
             .selected_text(monitor_label(w.monitor))
-            .width(190.0)
+            .width(220.0)
             .show_ui(ui, |ui| {
                 for i in 0..monitor_count() {
                     ui.selectable_value(&mut w.monitor, i, monitor_label(i));
@@ -4749,7 +4841,7 @@ fn wizard_capture(
                 .color(DIM),
         );
     });
-    ui.add_space(14.0);
+    ui.add_space(10.0);
     let (enc_text, enc_col) = probe_text(probe_state);
     let (ff_line, ff_col) = match ff_found {
         Some(p) => (format!("In use · {p}"), GREEN),
@@ -4765,10 +4857,10 @@ fn wizard_capture(
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            ui.set_min_width((inner_w - 34.0).max(100.0));
-            ui.spacing_mut().item_spacing.y = 12.0;
+            ui.set_min_width((inner_w - 26.0).max(100.0));
+            ui.spacing_mut().item_spacing.y = 8.0;
             status_row(ui, "Encoder", &enc_text, enc_col);
             status_row(ui, "FFmpeg", &ff_line, ff_col);
             status_row(ui, "Desktop audio", &audio_st.0, audio_st.1);
@@ -4776,7 +4868,7 @@ fn wizard_capture(
 
     // Live capture test: a real 1.6 s encode through this display and encoder,
     // with one decoded frame pulled back as visual proof.
-    ui.add_space(14.0);
+    ui.add_space(10.0);
     let can_test = ff_found.is_some() && matches!(probe_state, ProbeState::Done(_));
     let running = matches!(w.test, CaptureTestState::Running);
     let done = matches!(w.test, CaptureTestState::Done(_));
@@ -4784,12 +4876,13 @@ fn wizard_capture(
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            ui.set_min_width((inner_w - 34.0).max(100.0));
-            let content_w = (inner_w - 34.0).max(120.0);
+            ui.set_min_width((inner_w - 26.0).max(100.0));
+            let content_w = (inner_w - 26.0).max(120.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(label_semibold(12.5, TEXT, "Capture test"));
                     ui.add(
                         egui::Label::new(
@@ -4811,7 +4904,7 @@ fn wizard_capture(
                     }
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             match &w.test {
                 CaptureTestState::Idle => {
                     let hint = if can_test {
@@ -4852,75 +4945,100 @@ fn wizard_capture(
                         });
                 }
                 CaptureTestState::Done(t) => {
-                    let pw = 288.0_f32.min(content_w);
+                    // Preview beside the numbers keeps the step inside the fixed
+                    // body height at 1180×760 without scrolling.
+                    let detail_w = 214.0_f32;
+                    let pw = (content_w - detail_w - 12.0).clamp(170.0, 200.0);
                     let ph = (pw * 9.0 / 16.0).round();
-                    let (r, _) =
-                        ui.allocate_exact_size(Vec2::new(pw, ph), egui::Sense::hover());
-                    let p = ui.painter_at(r.expand(8.0));
-                    p.rect_filled(
-                        r.translate(Vec2::new(0.0, 5.0)).expand(1.0),
-                        CornerRadius::same(13),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 70),
-                    );
-                    if let Some(tex) = &w.test_tex {
-                        paint_image(&p, r, tex, CornerRadius::same(12));
-                    } else {
-                        p.rect_filled(r, CornerRadius::same(12), BG);
-                    }
-                    p.rect_stroke(
-                        r,
-                        CornerRadius::same(12),
-                        Stroke::new(1.5_f32, tint(GREEN, 190)),
-                        egui::StrokeKind::Inside,
-                    );
-                    let badge = egui::Rect::from_min_size(
-                        r.left_top() + Vec2::new(10.0, 10.0),
-                        Vec2::new(72.0, 20.0),
-                    );
-                    p.rect_filled(
-                        badge,
-                        CornerRadius::same(7),
-                        Color32::from_rgba_unmultiplied(6, 12, 28, 200),
-                    );
-                    p.text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        "TEST CLIP",
-                        FontId::new(9.5, semibold_family()),
-                        lighten(GREEN, 110),
-                    );
-                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        let (dot, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.5, GREEN);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "Test clip encoded · recorded 1.6 s · {} ms · {} · {}",
-                                    t.elapsed_ms,
-                                    format_size(t.bytes),
-                                    t.encoder
-                                ))
-                                .size(12.0)
-                                .color(TEXT),
-                            )
-                            .wrap(),
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let (r, _) =
+                            ui.allocate_exact_size(Vec2::new(pw, ph), egui::Sense::hover());
+                        let p = ui.painter_at(r.expand(8.0));
+                        p.rect_filled(
+                            r.translate(Vec2::new(0.0, 5.0)).expand(1.0),
+                            CornerRadius::same(13),
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 70),
                         );
+                        if let Some(tex) = &w.test_tex {
+                            paint_image(&p, r, tex, CornerRadius::same(12));
+                        } else {
+                            p.rect_filled(r, CornerRadius::same(12), BG);
+                        }
+                        p.rect_stroke(
+                            r,
+                            CornerRadius::same(12),
+                            Stroke::new(1.5_f32, tint(GREEN, 190)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let badge = egui::Rect::from_min_size(
+                            r.left_top() + Vec2::new(10.0, 10.0),
+                            Vec2::new(72.0, 20.0),
+                        );
+                        p.rect_filled(
+                            badge,
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(6, 12, 28, 200),
+                        );
+                        p.text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            "TEST CLIP",
+                            FontId::new(9.5, semibold_family()),
+                            lighten(GREEN, 110),
+                        );
+                        // Fixed-geometry block: rows sit at 19 px pitch on the
+                        // preview's exact height, so the result never grows
+                        // taller than the frame beside it.
+                        let (dr, _) = ui.allocate_exact_size(
+                            Vec2::new(detail_w, ph),
+                            egui::Sense::hover(),
+                        );
+                        let dp = ui.painter_at(dr);
+                        let x0 = dr.left();
+                        let top = dr.top();
+                        dp.circle_filled(egui::pos2(x0 + 4.0, top + 10.0), 3.5, GREEN);
+                        dp.text(
+                            egui::pos2(x0 + 15.0, top + 10.0),
+                            Align2::LEFT_CENTER,
+                            "Test clip encoded",
+                            FontId::new(12.8, semibold_family()),
+                            TEXT,
+                        );
+                        let rows = [
+                            ("Recorded", "1.6 s".to_string()),
+                            ("Encode time", format!("{} ms", t.elapsed_ms)),
+                            ("File size", format_size(t.bytes)),
+                            ("Encoder", t.encoder.clone()),
+                        ];
+                        for (i, (k, v)) in rows.iter().enumerate() {
+                            let y = top + 36.0 + i as f32 * 19.0;
+                            dp.text(
+                                egui::pos2(x0 + 0.0, y),
+                                Align2::LEFT_CENTER,
+                                *k,
+                                FontId::proportional(11.5),
+                                MUTED,
+                            );
+                            dp.text(
+                                egui::pos2(x0 + 78.0, y),
+                                Align2::LEFT_CENTER,
+                                v,
+                                FontId::proportional(11.8),
+                                TEXT,
+                            );
+                        }
                     });
                 }
             }
         });
 
-    ui.add_space(12.0);
+    ui.add_space(8.0);
     ui.add(
         egui::Label::new(
-            RichText::new(
-                "Audio records what your speakers play through system loopback. Microphone input is not recorded. Live CPU and RAM readings appear in the top bar once capture starts.",
-            )
-            .size(12.0)
-            .color(MUTED),
+            RichText::new("Audio records system loopback only — microphones are not recorded.")
+                .size(12.0)
+                .color(MUTED),
         )
         .wrap(),
     );
@@ -5125,10 +5243,10 @@ fn summary_tile(ui: &mut egui::Ui, w: f32, label: &str, value: &str, tone: Color
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(14, 7))
         .show(ui, |ui| {
             ui.set_min_width((w - 30.0).max(80.0));
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 12.0), egui::Sense::hover());
@@ -5475,7 +5593,7 @@ fn wizard_ready(
     ));
     let hk_line = hk_parts.join("      ");
     ui.label(label_semibold(22.0, TEXT, "Ready to roll"));
-    ui.add_space(6.0);
+    ui.add_space(2.0);
     ui.add(
         egui::Label::new(
             RichText::new("Here is what Starry will use. You can change any of it later in Settings.")
@@ -5484,8 +5602,8 @@ fn wizard_ready(
         )
         .wrap(),
     );
-    ui.add_space(14.0);
-    let gap = 10.0;
+    ui.add_space(8.0);
+    let gap = 6.0;
     let cell_w = ((inner_w - gap) / 2.0).floor();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -5493,7 +5611,7 @@ fn wizard_ready(
             ui,
             cell_w,
             "DISPLAY",
-            &format!("{} of {}", monitor_label(w.monitor), monitor_count()),
+            &display_summary(w.monitor),
             ACCENT,
             false,
         );
@@ -5542,7 +5660,7 @@ fn wizard_ready(
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
             ui.set_min_width((inner_w - 30.0).max(100.0));
             ui.horizontal(|ui| {
@@ -5564,12 +5682,12 @@ fn wizard_ready(
                 });
             });
         });
-    ui.add_space(12.0);
+    ui.add_space(8.0);
     Frame::new()
         .fill(Color32::from_rgb(25, 31, 57))
         .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
             ui.set_min_width((inner_w - 30.0).max(100.0));
             ui.horizontal(|ui| {
@@ -5633,6 +5751,18 @@ fn hint_pills(ui: &mut egui::Ui, hints: &[(String, String)]) {
 
 
 // ------------------------------------------------------------------ helpers
+
+fn display_summary(index: u32) -> String {
+    let label = monitor_label(index);
+    let count = monitor_count();
+    if count <= 1 {
+        return label;
+    }
+    match label.split_once(" · ") {
+        Some((name, rest)) => format!("{name} of {count} · {rest}"),
+        None => format!("{label} of {count}"),
+    }
+}
 
 fn fmt_clock(s: f64) -> String {
     let t = s.max(0.0) as u64;

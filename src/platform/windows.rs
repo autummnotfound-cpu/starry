@@ -11,13 +11,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
 
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    CreateBitmap, CreateDIBSection, DeleteObject, EnumDisplayDevicesW, EnumDisplaySettingsW, GetDC,
+    ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ACTIVE, ENUM_CURRENT_SETTINGS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -656,9 +657,50 @@ pub fn monitor_count() -> u32 {
     unsafe { GetSystemMetrics(SM_CMONITORS).max(1) as u32 }
 }
 
-/// Short label for a monitor picker entry, e.g. "Display 1".
+/// Short label for a monitor picker entry, e.g. "Display 1 · 2560×1440".
+/// Falls back to "Display N" when the display cannot be queried.
+///
+/// EnumDisplayDevices lists every adapter slot, including disconnected ones
+/// (flagged inactive), while capture indexes only attached outputs, so count
+/// only active displays when matching the requested index.
 pub fn monitor_label(index: u32) -> String {
-    format!("Display {}", index + 1)
+    let base = format!("Display {}", index + 1);
+    unsafe {
+        let mut name = None;
+        let mut active: u32 = 0;
+        for i in 0..32u32 {
+            let mut dev = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(None, i, &mut dev, 0).as_bool() {
+                break;
+            }
+            if (dev.StateFlags & DISPLAY_DEVICE_ACTIVE).0 == 0 {
+                continue;
+            }
+            if active == index {
+                name = Some(dev.DeviceName);
+                break;
+            }
+            active += 1;
+        }
+        let Some(name) = name else {
+            return base;
+        };
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+            return base;
+        }
+        let (w, h) = (mode.dmPelsWidth, mode.dmPelsHeight);
+        if w == 0 || h == 0 {
+            return base;
+        }
+        format!("{base} · {w}×{h}")
+    }
 }
 
 /// Windows has no session-type caveat: capture and hotkeys work on the

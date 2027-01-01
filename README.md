@@ -2,6 +2,14 @@
 
 1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and desktop audio, saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play in any player.
 
+## What's new in v1.2.0
+
+- **Setup wizard fits 1180×760**: fixed-height card so all five steps show in full without scrolling or a hidden footer; tighter spacing and compaction on Capture, Folder and Ready; the Capture test result now sits beside the preview in a fixed-geometry block (recorded length, encode time, file size, encoder). The footer tagline stays visible on every step.
+- **Home fits one screen**: shorter clip tiles and recording strip, Recent captures shown as three compact click-to-play cards (View all opens the Clips library), fixed-pitch status and hotkey rows, and a single-line summary note. Usage CPU/RAM stays in the Capture status card.
+- **Correct Windows display labels**: monitor pickers and summaries list only active displays with their resolution (`Display 1 · 1920×1080`) instead of counting inactive adapter slots; Home Capture status and the wizard Ready tile share the same label, with `Display 1 of N` when several monitors are active.
+- **Branding**: welcome screen "Welcome to Starry — a free, open source clipping software", and "Starry ; clipping is life" in the sidebar, wizard footer and Settings About.
+- **Polish**: status rows (Home and Settings) are painted at a fixed 17 px pitch and elide long values to the column, long recent-capture file names truncate cleanly, and card padding is slightly tighter.
+
 ## What's new in v1.1.0
 
 - **Real setup wizard**: step gating (missing encoder, bad hotkeys, unwritable folder), a **Test capture** button that records a real 1.6 s clip from the selected display and shows a decoded frame plus encode time and file size, live folder write-check with existing clip count, step fade-in, an amber session warning banner when the Linux display server can't support capture or hotkeys, and a start-with-login switch on the Ready step.
