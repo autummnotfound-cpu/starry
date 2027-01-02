@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,6 +11,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Margin, RichText,
     Stroke, TextureHandle, Vec2,
 };
+use raw_window_handle::HasWindowHandle;
 
 use crate::audio::{AudioService, AudioStatus};
 use crate::capture::{spawn_probe, test_capture, Capture, CaptureTest, ProbeState, Segment};
@@ -25,12 +25,12 @@ use crate::config::{
     default_clips_dir, local_dir, ClipSlot, Config, CLIP_COUNT, MAX_CLIP_SECS, MIN_CLIP_SECS,
 };
 use crate::platform::{
-    self, chord_from_parts, find_ffmpeg, foreground_game_label, hide_console, monitor_count,
-    monitor_label, open_folder, open_url, open_with_default, session_warning, show_in_folder,
-    spawn_hotkey_thread, spawn_tray, trim_working_set, validate_chord, Hotkey, HotkeyCmd,
-    HotkeyHandle, HotkeyState, HotkeyStatus, Metrics, ResourceSampler, TrayCmd, TrayEvent,
-    TrayHandle, TrayInfo, WakeFn,
+    self, chord_from_parts, find_ffmpeg, foreground_game_label, monitor_count, monitor_label,
+    open_folder, open_url, session_warning, show_in_folder, spawn_hotkey_thread, spawn_tray,
+    trim_working_set, validate_chord, Hotkey, HotkeyCmd, HotkeyHandle, HotkeyState, HotkeyStatus,
+    Metrics, ResourceSampler, TrayCmd, TrayEvent, TrayHandle, TrayInfo, WakeFn,
 };
+use crate::player::Player;
 use crate::recording::AudioDumper;
 
 const REPO_URL: &str = "https://github.com/autummnotfound-cpu/starry";
@@ -111,6 +111,7 @@ struct Wizard {
     long_hotkey: String,
     start_with_login: bool,
     record_mic: bool,
+    game_audio_only: bool,
     error: Option<String>,
     test: CaptureTestState,
     test_rx: Option<Receiver<Result<CaptureTest, String>>>,
@@ -149,6 +150,7 @@ impl Wizard {
             long_hotkey: cfg.long_hotkey.clone(),
             start_with_login: cfg.start_with_login,
             record_mic: cfg.record_mic,
+            game_audio_only: cfg.game_audio_only,
             error: None,
             test: CaptureTestState::Idle,
             test_rx: None,
@@ -285,12 +287,14 @@ pub struct StarryApp {
     metrics: Metrics,
     last_metrics_at: Option<Instant>,
     last_trim_at: Option<Instant>,
-    play_child: Option<Child>,
+    player: Option<Player>,
     tray: Option<TrayHandle>,
     tray_rx: Option<Receiver<TrayEvent>>,
     tray_info: TrayInfo,
     tray_hidden_once: bool,
     allow_close: bool,
+    /// Native window handle (HWND on Windows, 0 elsewhere) for taskbar hide/show.
+    main_hwnd: isize,
     thumbs: HashMap<PathBuf, ThumbState>,
     thumb_rx: Receiver<(PathBuf, Option<Vec<u8>>)>,
     thumb_job_tx: Sender<ThumbJob>,
@@ -314,7 +318,11 @@ impl StarryApp {
         let saved_cfg = cfg.clone();
         let ffmpeg = find_ffmpeg(cfg.ffmpeg_path.as_deref());
         let probe = spawn_probe(ffmpeg.clone());
-        let audio = AudioService::start_with_ring(cfg.ring_seconds(), cfg.record_mic);
+        let audio = AudioService::start_with_ring(
+            cfg.ring_seconds(),
+            cfg.record_mic,
+            cfg.game_audio_only,
+        );
         let (hk_tx, hotkey_rx) = mpsc::channel();
         let hotkey_status = Arc::new(Mutex::new(HotkeyStatus::default()));
         let hotkey_handle = spawn_hotkey_thread(
@@ -354,6 +362,17 @@ impl StarryApp {
             });
         }
         let (capture_tx, capture_rx) = mpsc::channel();
+        #[cfg(windows)]
+        let main_hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                raw_window_handle::RawWindowHandle::Win32(w) => Some(w.hwnd.get() as isize),
+                _ => None,
+            })
+            .unwrap_or(0);
+        #[cfg(not(windows))]
+        let main_hwnd: isize = 0;
         Self {
             ctx,
             cfg,
@@ -386,12 +405,13 @@ impl StarryApp {
             metrics: Metrics::default(),
             last_metrics_at: None,
             last_trim_at: None,
-            play_child: None,
+            player: None,
             tray,
             tray_rx,
             tray_info,
             tray_hidden_once: false,
             allow_close: false,
+            main_hwnd,
             thumbs: HashMap::new(),
             thumb_rx,
             thumb_job_tx,
@@ -428,6 +448,7 @@ impl StarryApp {
         for ev in tray_events {
             match ev {
                 TrayEvent::Show => {
+                    platform::tray_show_window(self.main_hwnd);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -530,12 +551,6 @@ impl StarryApp {
                     self.save_clip(secs as f64, &kind);
                 }
                 Hotkey::ToggleLong => self.toggle_recording(),
-            }
-        }
-
-        if let Some(child) = self.play_child.as_mut() {
-            if let Ok(Some(_)) = child.try_wait() {
-                self.play_child = None;
             }
         }
 
@@ -819,68 +834,34 @@ impl StarryApp {
         });
     }
 
-    /// Plays a saved clip in the bundled ffplay window so playback does not depend
-    /// on whatever the system's default video player is. One preview at a time.
-    fn play_clip(&mut self, path: &Path) {
-        // A previous ffplay may already have exited on its own (-autoexit);
-        // reap it first so the new preview replaces whatever is still playing.
-        if let Some(mut child) = self.play_child.take() {
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
-        let ffplay = self
-            .ffmpeg
-            .as_ref()
-            .map(|f| f.with_file_name(platform::FFPLAY_EXE))
-            .filter(|p| p.is_file());
-        let Some(ffplay) = ffplay else {
+    /// Opens a saved clip in Starry's built-in player (a modal over the app).
+    /// One preview at a time; opening another clip replaces the current one.
+    fn play_clip(&mut self, entry: &ClipEntry) {
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
             self.notice(
                 NoticeKind::Info,
                 format!(
-                    "{} not found beside FFmpeg — opening with the system player.",
-                    platform::FFPLAY_EXE
+                    "{} was not found — Starry needs it beside the app to play clips.",
+                    platform::FFMPEG_EXE
                 ),
             );
-            open_with_default(path);
             return;
         };
-        let title = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Starry clip".into());
-        let mut cmd = Command::new(&ffplay);
-        cmd.arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-autoexit")
-            .arg("-hwaccel")
-            .arg("auto")
-            .arg("-window_title")
-            .arg(&title)
-            .arg("-x")
-            .arg("1280")
-            .arg("-y")
-            .arg("720")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        hide_console(&mut cmd);
-        match cmd.spawn() {
-            Ok(child) => self.play_child = Some(child),
-            Err(e) => {
-                self.notice(
-                    NoticeKind::Info,
-                    format!("Built-in player could not start ({e}) — opening with the system player."),
-                );
-                open_with_default(path);
-            }
+        if !entry.path.is_file() {
+            self.notice(
+                NoticeKind::Error,
+                format!("Clip file is missing: {}", entry.meta.file_name),
+            );
+            self.refresh_clips();
+            return;
         }
+        let title = entry.meta.file_name.clone();
+        self.player = Some(Player::open(
+            &ffmpeg,
+            &entry.path,
+            title,
+            entry.meta.duration_secs,
+        ));
     }
 
     /// Reads raw key presses while a hotkey row is capturing. The key events are
@@ -1375,6 +1356,9 @@ impl StarryApp {
         if old.record_mic != self.cfg.record_mic {
             self.audio.set_mic_enabled(self.cfg.record_mic);
         }
+        if old.game_audio_only != self.cfg.game_audio_only {
+            self.audio.set_game_audio_only(self.cfg.game_audio_only);
+        }
         if ff_changed {
             self.ffmpeg = find_ffmpeg(self.cfg.ffmpeg_path.as_deref());
             self.probe = spawn_probe(self.ffmpeg.clone());
@@ -1429,6 +1413,7 @@ impl StarryApp {
         draft.setup_complete = true;
         draft.start_with_login = w.start_with_login;
         draft.record_mic = w.record_mic;
+        draft.game_audio_only = w.game_audio_only;
         for slot in draft.clips.iter_mut() {
             slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
         }
@@ -1466,6 +1451,9 @@ impl StarryApp {
         if old.record_mic != self.cfg.record_mic {
             // Toggling the microphone in the wizard takes effect immediately.
             self.audio.set_mic_enabled(self.cfg.record_mic);
+        }
+        if old.game_audio_only != self.cfg.game_audio_only {
+            self.audio.set_game_audio_only(self.cfg.game_audio_only);
         }
         self.chord_capture = None;
         self.notice(NoticeKind::Good, "Setup complete — Starry is capturing.");
@@ -2075,7 +2063,7 @@ impl StarryApp {
                 }
             });
             if let Some(e) = play_recent {
-                self.play_clip(&e.path);
+                self.play_clip(&e);
             }
             if view_all {
                 self.page = Page::Clips;
@@ -2164,7 +2152,7 @@ impl StarryApp {
                 kv(ui, "Display", &display_summary(cfg.monitor));
                 kv(ui, "Bitrate", &format!("{} Mbps CBR", cfg.bitrate_mbps));
                 kv(ui, "Replay buffer", &format!("{} s on disk", cfg.keep_segments));
-                kv(ui, "Desktop audio", &audio_line);
+                kv(ui, "Audio", &audio_line);
                 kv(ui, "Microphone", &mic_line);
                 let usage = format!(
                     "{:.1}% CPU · {:.0} MB RAM",
@@ -2197,10 +2185,14 @@ impl StarryApp {
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(if cfg.record_mic {
-                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is minimized. Audio mixes desktop loopback and the microphone."
+                        RichText::new(if cfg.game_audio_only && cfg.record_mic {
+                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is in the tray. Clips record the focused game's audio plus the microphone; nothing else on the desktop."
+                        } else if cfg.game_audio_only {
+                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is in the tray. Clips record the focused game's audio — desktop music and chat stay out."
+                        } else if cfg.record_mic {
+                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is in the tray. Audio records all desktop audio and the microphone."
                         } else {
-                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is minimized. Audio records desktop loopback — microphone is off."
+                            "Change them in Settings › Clips & hotkeys. Hotkeys work while Starry is in the tray. Audio records all desktop audio — microphone is off."
                         })
                         .size(11.5)
                         .color(MUTED),
@@ -2337,7 +2329,7 @@ impl StarryApp {
             open_folder(&dir);
         }
         match action {
-            Some(ClipAction::Play(e)) => self.play_clip(&e.path),
+            Some(ClipAction::Play(e)) => self.play_clip(&e),
             Some(ClipAction::Folder(e)) => show_in_folder(&e.path),
             Some(ClipAction::AskDelete(p)) => self.confirm_delete = Some(p),
             Some(ClipAction::CancelDelete) => self.confirm_delete = None,
@@ -2383,6 +2375,7 @@ impl StarryApp {
 
         let mon_count = monitor_count();
         let mic_st = mic_text(&self.audio.mic_status(), self.cfg.record_mic);
+        let aud_st = audio_text(&self.audio.status());
         card(ui, |ui| {
             section_title(ui, "Capture");
             ui.spacing_mut().slider_width = 140.0;
@@ -2428,6 +2421,22 @@ impl StarryApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                ui.label(RichText::new("Game audio only").size(13.0).color(MUTED));
+                toggle(ui, &mut self.cfg.game_audio_only);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(aud_st.0.clone()).size(12.0).color(aud_st.1),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.label(
+                RichText::new("Records just the game in focus — music, chat and browsers stay out. Falls back to all desktop audio when no game is fullscreen or its audio can't be isolated.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("Microphone").size(13.0).color(MUTED));
                 toggle(ui, &mut self.cfg.record_mic);
                 ui.label(
@@ -2437,7 +2446,7 @@ impl StarryApp {
                 );
             });
             ui.label(
-                RichText::new("Mix the default microphone with desktop audio in clips and long recordings.")
+                RichText::new("Mix the default microphone with system audio in clips and long recordings.")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -2678,7 +2687,11 @@ impl StarryApp {
                 );
             });
             ui.label(
-                RichText::new(if self.cfg.record_mic {
+                RichText::new(if self.cfg.game_audio_only && self.cfg.record_mic {
+                    "Focused game audio and microphone are mixed into every clip and recording; other desktop sound stays out."
+                } else if self.cfg.game_audio_only {
+                    "Focused game audio only — desktop music and chat stay out; microphone capture is off."
+                } else if self.cfg.record_mic {
                     "Desktop audio and microphone are mixed into every clip and recording."
                 } else {
                     "Desktop audio only — microphone capture is off."
@@ -3082,7 +3095,12 @@ impl eframe::App for StarryApp {
             && !self.allow_close
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // Minimize instead of hiding: eframe stops calling `update` while the
+            // window is invisible, which starved the hotkey channel. A minimized
+            // window keeps ticking; ITaskbarList::DeleteTab drops it from the
+            // taskbar and Alt+Tab so the tray icon is the only entry point.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            platform::tray_hide_window(self.main_hwnd);
             if !self.tray_hidden_once {
                 self.tray_hidden_once = true;
                 if let Some(tray) = &self.tray {
@@ -3119,15 +3137,17 @@ impl eframe::App for StarryApp {
                         });
                 });
         }
+        if let Some(p) = self.player.as_mut() {
+            if !p.show(ctx) {
+                self.player = None;
+            }
+        }
     }
 }
 
 impl Drop for StarryApp {
     fn drop(&mut self) {
-        if let Some(mut child) = self.play_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.player = None;
         if let Some(mut rec) = self.recording.take() {
             rec.dumper.take();
             let _ = fs::remove_dir_all(&rec.stage_dir);
@@ -4926,7 +4946,35 @@ fn wizard_capture(
             ui.spacing_mut().item_spacing.y = 8.0;
             status_row(ui, "Encoder", &enc_text, enc_col);
             status_row(ui, "FFmpeg", &ff_line, ff_col);
-            status_row(ui, "Desktop audio", &audio_st.0, audio_st.1);
+            status_row(ui, "System audio", &audio_st.0, audio_st.1);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
+                let tone = if w.game_audio_only { GREEN } else { MUTED };
+                ui.painter().circle_filled(r.center(), 5.0, tint(tone, 52));
+                ui.painter().circle_filled(r.center(), 3.0, tone);
+                let (lr, _) = ui.allocate_exact_size(Vec2::new(96.0, 18.0), egui::Sense::hover());
+                ui.painter().text(
+                    lr.left_center(),
+                    Align2::LEFT_CENTER,
+                    "Game audio only",
+                    FontId::new(12.3, semibold_family()),
+                    TEXT,
+                );
+                toggle(ui, &mut w.game_audio_only);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if w.game_audio_only {
+                            "Clips keep the focused game's sound; music and chat stay out."
+                        } else {
+                            "Clips record everything playing on the desktop."
+                        })
+                        .size(12.3)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
@@ -5118,9 +5166,9 @@ fn wizard_capture(
     ui.add(
         egui::Label::new(
             RichText::new(if w.record_mic {
-                "Desktop audio and the microphone are mixed into every clip and recording."
+                "System audio and the microphone are mixed into every clip and recording."
             } else {
-                "Desktop audio only — microphone is off."
+                "System audio only — microphone is off."
             })
             .size(12.0)
             .color(MUTED),
@@ -5721,6 +5769,11 @@ fn wizard_ready(
         } else {
             format!("{}\nMicrophone: off", audio_st.0)
         };
+        let audio_summary = if w.game_audio_only {
+            format!("{audio_summary}\nGame audio only: on")
+        } else {
+            format!("{audio_summary}\nGame audio only: off")
+        };
         summary_tile(ui, cell_w, "AUDIO", &audio_summary, AMBER, true);
         summary_tile(
             ui,
@@ -5757,10 +5810,35 @@ fn wizard_ready(
             ui.set_min_width((inner_w - 30.0).max(100.0));
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    ui.label(label_semibold(12.5, TEXT, "Game audio only"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Record just the focused fullscreen game — music, chat and browsers stay out. Falls back to desktop audio when no game is in focus.")
+                                .size(11.5)
+                                .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    toggle(ui, &mut w.game_audio_only);
+                });
+            });
+        });
+    ui.add_space(8.0);
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_min_width((inner_w - 30.0).max(100.0));
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
                     ui.label(label_semibold(12.5, TEXT, "Record microphone"));
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Mix the default microphone with desktop audio in clips and recordings.")
+                            RichText::new("Mix the default microphone with system audio in clips and recordings.")
                                 .size(11.5)
                                 .color(MUTED),
                         )
@@ -5813,10 +5891,14 @@ fn wizard_ready(
                 ui.painter().circle_filled(r.center(), 4.0, AMBER);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(if w.record_mic {
-                            "Desktop audio and the microphone are mixed into every clip and recording."
+                        RichText::new(if w.game_audio_only && w.record_mic {
+                            "Game audio and the microphone are recorded; desktop music and chat stay out. Microphone is mixed into every clip and recording."
+                        } else if w.game_audio_only {
+                            "Game audio only is on — the focused game's sound is recorded, desktop music and chat stay out. Microphone is off."
+                        } else if w.record_mic {
+                            "All desktop audio and the microphone are mixed into every clip and recording."
                         } else {
-                            "Desktop audio only — microphone is off."
+                            "All desktop audio is recorded — microphone is off."
                         })
                         .size(12.0)
                         .color(TEXT),
@@ -5947,8 +6029,10 @@ fn prettify_encoder(name: &str) -> &str {
 
 fn audio_text(s: &AudioStatus) -> (String, Color32) {
     match s {
-        AudioStatus::Starting => ("Starting desktop audio…".to_string(), AMBER),
-        AudioStatus::Running(d) => (format!("Desktop audio ready · {d}"), GREEN),
+        AudioStatus::Starting => ("Starting audio…".to_string(), AMBER),
+        // Running already carries the full sentence: "Game audio ready · …",
+        // "Desktop audio ready · no game in focus · …", or the desktop format.
+        AudioStatus::Running(d) => (d.clone(), GREEN),
         AudioStatus::Error(e) => (
             format!("Unavailable — clips save without audio ({e})"),
             AMBER,
@@ -5959,14 +6043,14 @@ fn audio_text(s: &AudioStatus) -> (String, Color32) {
 
 fn mic_text(s: &AudioStatus, enabled: bool) -> (String, Color32) {
     if !enabled {
-        return ("Off — desktop audio only".to_string(), DIM);
+        return ("Off".to_string(), DIM);
     }
     match s {
         AudioStatus::Disabled => ("On".to_string(), GREEN),
         AudioStatus::Starting => ("Starting microphone…".to_string(), AMBER),
         AudioStatus::Running(d) => (format!("Microphone ready · {d}"), GREEN),
         AudioStatus::Error(e) => (
-            format!("Unavailable — clips keep desktop audio only ({e})"),
+            format!("Unavailable — clips save without the microphone ({e})"),
             AMBER,
         ),
     }

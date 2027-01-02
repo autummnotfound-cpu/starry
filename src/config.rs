@@ -64,8 +64,12 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// Launch Starry automatically when the user signs in.
     pub start_with_login: bool,
-    /// Capture the default microphone and mix it with desktop audio.
+    /// Capture the default microphone and mix it with the system audio.
     pub record_mic: bool,
+    /// Capture only the focused fullscreen game's audio (per-process loopback)
+    /// instead of every sound on the desktop. Falls back to desktop audio when
+    /// no game is in focus or the game's audio cannot be isolated.
+    pub game_audio_only: bool,
 }
 
 impl Default for Config {
@@ -83,6 +87,7 @@ impl Default for Config {
             minimize_to_tray: true,
             start_with_login: false,
             record_mic: true,
+            game_audio_only: true,
         }
     }
 }

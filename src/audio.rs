@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -9,19 +11,46 @@ use std::time::Duration;
 use crate::platform::{qpc_freq, qpc_now};
 
 #[cfg(windows)]
-use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 #[cfg(windows)]
 use std::ptr::null_mut;
 #[cfg(windows)]
-use windows::core::GUID;
+use std::sync::mpsc;
+#[cfg(windows)]
+use windows::core::{w, GUID, Interface, PWSTR};
+#[cfg(windows)]
+use windows::Win32::Foundation::{CloseHandle, RECT};
+#[cfg(windows)]
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+};
+#[cfg(windows)]
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+#[cfg(windows)]
+use windows::Win32::System::Variant::VT_BLOB;
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
 };
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -47,6 +76,127 @@ pub enum AudioStatus {
     Error(String),
     /// Microphone capture is switched off in settings; desktop audio only.
     Disabled,
+}
+
+/// A process whose audio is being isolated (the focused fullscreen game).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct GameTarget {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// The process that owns the foreground window, and whether its window covers
+/// the monitor it sits on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct ForegroundApp {
+    pub pid: u32,
+    pub name: String,
+    pub fullscreen: bool,
+}
+
+/// Lowercase executable stems that never count as a game even when their
+/// window covers the whole screen: shell surfaces, browsers, launchers, chat,
+/// media players and the tools people alt-tab to between rounds.
+#[cfg_attr(not(windows), allow(dead_code))]
+const AUDIO_EXCLUDED_APPS: &[&str] = &[
+    "starry",
+    "explorer",
+    "progman",
+    "workerw",
+    "shellhost",
+    "shellexperiencehost",
+    "startmenuexperiencehost",
+    "searchhost",
+    "searchapp",
+    "textinputhost",
+    "applicationframehost",
+    "lockapp",
+    "systemsettings",
+    "msedge",
+    "chrome",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "iexplore",
+    "spotify",
+    "itunes",
+    "music",
+    "music.ui",
+    "vlc",
+    "mpv",
+    "foobar2000",
+    "wmplayer",
+    "potplayermini",
+    "potplayermini64",
+    "telegram",
+    "discord",
+    "slack",
+    "teams",
+    "ms-teams",
+    "whatsapp",
+    "zoom",
+    "skype",
+    "steam",
+    "steamwebhelper",
+    "epicgameslauncher",
+    "battle.net",
+    "riotclient",
+    "riotclientservices",
+    "obs64",
+    "obs32",
+    "code",
+    "devenv",
+    "notepad",
+    "notepad++",
+    "windowsterminal",
+    "wt",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "regedit",
+    "photos",
+    "mspaint",
+    "snippingtool",
+    "calculatorapp",
+    "taskmgr",
+    "control",
+];
+
+/// True when the executable name is on the never-a-game list.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_excluded_app(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    AUDIO_EXCLUDED_APPS.contains(&stem)
+}
+
+/// Decide which process per-process loopback should follow.
+///
+/// Sticky by design: a live target keeps capture until it exits or a different
+/// non-excluded app takes the foreground in fullscreen. Alt-tabbing to a chat
+/// window or the desktop never drops the game's audio.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn choose_target(
+    current: Option<&GameTarget>,
+    fg: Option<&ForegroundApp>,
+    alive: impl Fn(u32) -> bool,
+) -> Option<GameTarget> {
+    let current = current.filter(|t| alive(t.pid));
+    if let Some(fg) = fg {
+        if fg.fullscreen && !is_excluded_app(&fg.name) {
+            if current.as_ref().map(|t| t.pid) == Some(fg.pid) {
+                return current.cloned();
+            }
+            return Some(GameTarget {
+                pid: fg.pid,
+                name: fg.name.clone(),
+            });
+        }
+    }
+    current.cloned()
 }
 
 fn round_div(num: i128, den: i128) -> i64 {
@@ -401,18 +551,37 @@ pub struct AudioService {
     mic_join: Option<JoinHandle<()>>,
     freq: i64,
     mic_enabled: bool,
+    game_audio_only: bool,
+}
+
+/// Run one capture session on its own thread; any error lands in `status`.
+fn spawn_capture(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    freq: i64,
+    game_audio_only: bool,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let res = unsafe { run_capture(ring, status.clone(), stop, freq, game_audio_only) };
+        if let Err(e) = res {
+            *status.lock().unwrap() = AudioStatus::Error(e);
+        }
+    })
 }
 
 impl AudioService {
     /// Desktop loopback only (selftest and callers that do not configure a mic).
     pub fn start() -> Self {
-        Self::start_with_ring(RING_SECONDS, false)
+        Self::start_with_ring(RING_SECONDS, false, false)
     }
 
     /// Start loopback capture with a ring sized for `ring_secs` seconds of audio.
     /// When `record_mic` is true the default capture endpoint is recorded in
-    /// parallel into a second ring and mixed in on read.
-    pub fn start_with_ring(ring_secs: u64, record_mic: bool) -> Self {
+    /// parallel into a second ring and mixed in on read. When `game_audio_only`
+    /// is true the system ring follows the focused fullscreen game's process
+    /// tree (Windows) and falls back to desktop audio when no game is in focus.
+    pub fn start_with_ring(ring_secs: u64, record_mic: bool, game_audio_only: bool) -> Self {
         let freq = qpc_freq();
         let ring = Arc::new(Mutex::new(AudioRing::with_seconds(freq, ring_secs)));
         let mic_ring = Arc::new(Mutex::new(AudioRing::with_seconds(freq, ring_secs)));
@@ -422,36 +591,58 @@ impl AudioService {
         } else {
             AudioStatus::Disabled
         }));
-        let stop = Arc::new(AtomicBool::new(false));
-        let join = {
-            let ring = ring.clone();
-            let status = status.clone();
-            let stop = stop.clone();
-            thread::spawn(move || {
-                match unsafe { run_loopback(ring, status.clone(), stop, freq) } {
-                    Ok(()) => {}
-                    Err(e) => {
-                        *status.lock().unwrap() = AudioStatus::Error(e);
-                    }
-                }
-            })
-        };
         let mut svc = Self {
             ring,
             mic_ring,
             status,
             mic_status,
-            stop,
-            join: Some(join),
+            stop: Arc::new(AtomicBool::new(false)),
+            join: None,
             mic_stop: None,
             mic_join: None,
             freq,
             mic_enabled: false,
+            game_audio_only,
         };
+        svc.spawn_system();
         if record_mic {
             svc.start_mic();
         }
         svc
+    }
+
+    fn spawn_system(&mut self) {
+        *self.status.lock().unwrap() = AudioStatus::Starting;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = stop.clone();
+        self.join = Some(spawn_capture(
+            self.ring.clone(),
+            self.status.clone(),
+            stop,
+            self.freq,
+            self.game_audio_only,
+        ));
+    }
+
+    fn stop_system(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+
+    /// Switch between game-only audio and full desktop audio at runtime.
+    /// The ring anchor is kept so an in-progress long recording stays aligned.
+    pub fn set_game_audio_only(&mut self, on: bool) {
+        if on == self.game_audio_only {
+            return;
+        }
+        self.game_audio_only = on;
+        #[cfg(windows)]
+        {
+            self.stop_system();
+            self.spawn_system();
+        }
     }
 
     pub fn status(&self) -> AudioStatus {
@@ -540,10 +731,7 @@ impl AudioService {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+        self.stop_system();
         self.stop_mic();
     }
 }
@@ -687,12 +875,19 @@ unsafe fn convert_packet(
     out
 }
 
+/// Default render-endpoint loopback (all desktop audio). `note` adds a short
+/// status qualifier after "Desktop audio ready" — the game-audio supervisor
+/// uses it to say no game is in focus or that a game could not be isolated.
+/// `keep` is polled every 250 ms; returning false ends this capture cleanly so
+/// the supervisor can switch to another target.
 #[cfg(windows)]
 unsafe fn run_loopback(
     ring: Arc<Mutex<AudioRing>>,
     status: Arc<Mutex<AudioStatus>>,
     stop: Arc<AtomicBool>,
     freq: i64,
+    keep: &dyn Fn() -> bool,
+    note: Option<&str>,
 ) -> Result<(), String> {
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
@@ -744,23 +939,30 @@ unsafe fn run_loopback(
 
     {
         let mut st = status.lock().unwrap();
-        *st = AudioStatus::Running(format!(
-            "{} Hz · {} ch · {}",
-            rate,
-            channels,
-            if is_float {
-                "f32".to_string()
-            } else {
-                format!("{bits}-bit PCM")
-            }
-        ));
+        let fmt = if is_float {
+            "f32".to_string()
+        } else {
+            format!("{bits}-bit PCM")
+        };
+        let line = match note {
+            Some(n) => format!("Desktop audio ready · {n} · {rate} Hz · {channels} ch · {fmt}"),
+            None => format!("Desktop audio ready · {rate} Hz · {channels} ch · {fmt}"),
+        };
+        *st = AudioStatus::Running(line);
     }
 
     let mut resampler = Resampler::new(rate);
     let mut scratch: Vec<f32>;
+    let mut last_keep = std::time::Instant::now();
     let _ = freq;
 
     while !stop.load(Ordering::Relaxed) {
+        if last_keep.elapsed() >= Duration::from_millis(250) {
+            last_keep = std::time::Instant::now();
+            if !keep() {
+                break;
+            }
+        }
         let mut drained = 0u32;
         loop {
             let packet_frames = match capture.GetNextPacketSize() {
@@ -808,6 +1010,381 @@ unsafe fn run_loopback(
 
     let _ = client.Stop();
     Ok(())
+}
+
+// ---------------------------------------------------------------- Windows (per-process game audio)
+
+/// Completed activation result handed from WASAPI's callback thread to ours.
+#[cfg(windows)]
+struct SendIface(windows::core::IUnknown);
+// The interface comes from an MTA activation; the supervisor thread is MTA too.
+#[cfg(windows)]
+unsafe impl Send for SendIface {}
+
+/// Callback object for `ActivateAudioInterfaceAsync`.
+#[cfg(windows)]
+#[windows::core::implement(IActivateAudioInterfaceCompletionHandler)]
+struct ActivationHandler {
+    tx: mpsc::Sender<Result<SendIface, String>>,
+}
+
+#[cfg(windows)]
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        activateoperation: windows::core::Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        let mut hr = windows::core::HRESULT(0);
+        let mut iface: Option<windows::core::IUnknown> = None;
+        let res = match activateoperation
+            .ok()
+            .and_then(|op| unsafe { op.GetActivateResult(&mut hr, &mut iface) })
+        {
+            Ok(()) if hr.is_ok() => match iface {
+                Some(i) => Ok(SendIface(i)),
+                None => Err("process audio activation returned no interface".to_string()),
+            },
+            Ok(()) => Err(format!("process audio activation failed: {hr:?}")),
+            Err(e) => Err(format!("process audio activation result: {e}")),
+        };
+        let _ = self.tx.send(res);
+        Ok(())
+    }
+}
+
+/// Open the Windows process-loopback virtual device for `pid` (including all
+/// child processes, so launcher-spawned games are captured whole). Must be
+/// called from an MTA thread; the returned client is used on that same thread.
+#[cfg(windows)]
+fn activate_process_client(pid: u32) -> Result<IAudioClient, String> {
+    unsafe {
+        let (tx, rx) = mpsc::channel::<Result<SendIface, String>>();
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler { tx }.into();
+        // AUDIOCLIENT_ACTIVATION_PARAMS { ActivationType = PROCESS_LOOPBACK (1),
+        // ProcessLoopbackParams { TargetProcessId, ProcessLoopbackMode =
+        // INCLUDE_TARGET_PROCESS_TREE (0) } } — three consecutive DWORDs.
+        let mut params: [u32; 3] = [1, pid, 0];
+        // PROPVARIANT's Drop runs PropVariantClear, which CoTaskMemFree's a
+        // VT_BLOB pBlobData pointer. Our blob lives on the stack, so the
+        // PROPVARIANT itself must never be dropped.
+        let pv = ManuallyDrop::new(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: std::mem::size_of_val(&params) as u32,
+                            pBlobData: params.as_mut_ptr() as *mut u8,
+                        },
+                    },
+                }),
+            },
+        });
+        let op = ActivateAudioInterfaceAsync(
+            w!("VAD\\Process_Loopback"),
+            &IAudioClient::IID,
+            Some(&*pv),
+            &handler,
+        );
+        let op = op.map_err(|e| format!("process audio activation: {e}"))?;
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "process audio activation timed out".to_string())?;
+        drop(op);
+        let iface = result?;
+        let client = iface
+            .0
+            .cast::<IAudioClient>()
+            .map_err(|e| format!("process audio client: {e}"))?;
+        Ok(client)
+    }
+}
+
+/// Is `pid` still running? `OpenProcess` with query rights works across
+/// integrity levels for normal user processes; a process we cannot open is
+/// treated as gone so the supervisor falls back instead of capturing forever.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        // STILL_ACTIVE is the one exit code GetExitCodeProcess reports for a
+        // live process; anything else means it has exited.
+        ok && code == 259
+    }
+}
+
+/// Executable stem for `pid` (e.g. "EldenRing"), or None if it cannot be read.
+#[cfg(windows)]
+fn process_name(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        let lower = file.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        Some(stem.to_string())
+    }
+}
+
+/// Foreground window's process and whether its window covers the monitor's
+/// full bounds (borderless fullscreen and exclusive fullscreen both qualify).
+#[cfg(windows)]
+fn foreground_app() -> Option<ForegroundApp> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let name = process_name(pid)?;
+        let mut rect = RECT::default();
+        let fullscreen = if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let m = mi.rcMonitor;
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                let mw = m.right - m.left;
+                let mh = m.bottom - m.top;
+                w >= mw && h >= mh && rect.left <= m.left && rect.top <= m.top
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Some(ForegroundApp {
+            pid,
+            name,
+            fullscreen,
+        })
+    }
+}
+
+/// Stream 48 kHz stereo s16 from a process-loopback client into the ring.
+/// Process loopback often stamps packets with QPC 0, so timestamps are
+/// synthesized from the wall clock and re-anchored whenever the stream stalls.
+#[cfg(windows)]
+unsafe fn run_game_loopback(
+    client: IAudioClient,
+    name: &str,
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: &AtomicBool,
+    keep: &dyn Fn() -> bool,
+    freq: i64,
+) -> Result<(), String> {
+    let wfx = windows::Win32::Media::Audio::WAVEFORMATEX {
+        wFormatTag: 1, // WAVE_FORMAT_PCM
+        nChannels: CHANNELS as u16,
+        nSamplesPerSec: SAMPLE_RATE,
+        nAvgBytesPerSec: SAMPLE_RATE * (CHANNELS as u32) * 2,
+        nBlockAlign: (CHANNELS as u16) * 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    // The process-loopback device rejects a zero buffer duration (0x88890002);
+    // 200 ms matches the official ApplicationLoopback sample.
+    client
+        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &wfx, None)
+        .map_err(|e| format!("init process loopback: {e}"))?;
+    let capture: IAudioCaptureClient = client
+        .GetService()
+        .map_err(|e| format!("process capture service: {e}"))?;
+    client
+        .Start()
+        .map_err(|e| format!("start process loopback: {e}"))?;
+
+    {
+        let mut st = status.lock().unwrap();
+        *st = AudioStatus::Running(format!("Game audio ready · {name} · 48 kHz stereo"));
+    }
+
+    let mut synth_qpc: i64 = 0;
+    let mut last_keep = std::time::Instant::now();
+    let mut scratch: Vec<f32>;
+
+    while !stop.load(Ordering::Relaxed) {
+        if last_keep.elapsed() >= Duration::from_millis(250) {
+            last_keep = std::time::Instant::now();
+            if !keep() {
+                break;
+            }
+        }
+        let mut drained = 0u32;
+        loop {
+            let packet_frames = match capture.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if packet_frames == 0 {
+                break;
+            }
+            let mut data: *mut u8 = null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let mut devpos = 0u64;
+            let mut qpcpos = 0u64;
+            if capture
+                .GetBuffer(&mut data, &mut frames, &mut flags, Some(&mut devpos), Some(&mut qpcpos))
+                .is_err()
+            {
+                break;
+            }
+            if frames > 0 {
+                let silent = (flags & 2) != 0; // AUDCLNT_BUFFERFLAGS_SILENT
+                scratch = convert_packet(data as *const u8, frames as usize, CHANNELS, 16, false, silent);
+                let now = qpc_now();
+                let dur = round_div(frames as i128 * freq as i128, SAMPLE_RATE as i128);
+                let device_qpc = qpcpos as i64;
+                let qpc = if device_qpc > 0 && (now - device_qpc).abs() <= freq.saturating_mul(5) {
+                    synth_qpc = device_qpc + dur;
+                    device_qpc
+                } else {
+                    if synth_qpc == 0
+                        || (now - synth_qpc) > freq / 10
+                        || (synth_qpc - now) > freq / 10
+                    {
+                        synth_qpc = now - dur;
+                    }
+                    let q = synth_qpc;
+                    synth_qpc += dur;
+                    q
+                };
+                ring.lock().unwrap().write_packet(qpc, &scratch);
+                drained += 1;
+            }
+            let _ = capture.ReleaseBuffer(frames);
+            if drained >= 64 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(if drained > 0 { 2 } else { 8 }));
+    }
+
+    let _ = client.Stop();
+    Ok(())
+}
+
+/// System-audio entry point. Desktop mode runs one loopback for the session.
+/// Game mode supervises the target: sticky to the focused fullscreen game
+/// while it lives, desktop fallback with a status note when no game is in
+/// focus or the game's process audio could not be isolated.
+#[cfg(windows)]
+unsafe fn run_capture(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    freq: i64,
+    game_audio_only: bool,
+) -> Result<(), String> {
+    if !game_audio_only {
+        return run_loopback(ring, status, stop, freq, &|| true, None);
+    }
+    // ActivateAudioInterfaceAsync refuses to run on a thread with no COM
+    // apartment; the supervisor thread is fresh, so join the MTA here.
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let mut target: Option<GameTarget> = None;
+    let mut failed: Option<u32> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let fg = foreground_app();
+        let next = choose_target(target.as_ref(), fg.as_ref(), process_alive);
+        let next_pid = next.as_ref().map(|t| t.pid);
+        if failed.is_some() && failed != next_pid {
+            failed = None;
+        }
+        target = next;
+        match &target {
+            Some(t) if failed != Some(t.pid) => {
+                let pid = t.pid;
+                match activate_process_client(pid) {
+                    Ok(client) => {
+                        let res = run_game_loopback(
+                            client,
+                            &t.name,
+                            ring.clone(),
+                            status.clone(),
+                            &stop,
+                            &|| process_alive(pid),
+                            freq,
+                        );
+                        if res.is_err() {
+                            failed = Some(pid);
+                        }
+                    }
+                    Err(_) => {
+                        failed = Some(pid);
+                    }
+                }
+            }
+            Some(t) => {
+                // This process could not be isolated: play the desktop mix and
+                // say so until the target changes or exits.
+                let pid = t.pid;
+                let t_keep = t.clone();
+                let keep = move || {
+                    choose_target(Some(&t_keep), foreground_app().as_ref(), process_alive)
+                        .map(|n| n.pid)
+                        == Some(pid)
+                };
+                let note = format!("{} couldn't be isolated · all desktop audio", t.name);
+                run_loopback(ring.clone(), status.clone(), stop.clone(), freq, &keep, Some(&note))?;
+            }
+            None => {
+                // Keep the desktop mix while nothing is in focus; hand off as
+                // soon as a fullscreen game appears.
+                let keep = || {
+                    choose_target(None, foreground_app().as_ref(), process_alive).is_none()
+                };
+                run_loopback(
+                    ring.clone(),
+                    status.clone(),
+                    stop.clone(),
+                    freq,
+                    &keep,
+                    Some("no game in focus"),
+                )?;
+            }
+        }
+    }
 }
 
 /// Default capture endpoint (microphone) through WASAPI shared mode. Same
@@ -952,6 +1529,19 @@ unsafe fn run_loopback(
                 .map_err(|parec_err| format!("{native_err}; parec fallback: {parec_err}"))
         }
     }
+}
+
+/// Linux has no per-process loopback; the game-audio preference is a Windows
+/// feature and the default sink monitor is captured either way.
+#[cfg(target_os = "linux")]
+unsafe fn run_capture(
+    ring: Arc<Mutex<AudioRing>>,
+    status: Arc<Mutex<AudioStatus>>,
+    stop: Arc<AtomicBool>,
+    freq: i64,
+    _game_audio_only: bool,
+) -> Result<(), String> {
+    run_loopback(ring, status, stop, freq)
 }
 
 /// Native PipeWire monitor capture through `lamco-pipewire`'s audio engine:
@@ -1226,5 +1816,94 @@ mod tests {
         };
         let desktop = solo.read_frames(0, 240);
         assert!(desktop.iter().all(|&s| s == f32_to_i16(0.75)));
+    }
+
+    fn fg(pid: u32, name: &str, fullscreen: bool) -> ForegroundApp {
+        ForegroundApp {
+            pid,
+            name: name.to_string(),
+            fullscreen,
+        }
+    }
+
+    fn target(pid: u32, name: &str) -> GameTarget {
+        GameTarget {
+            pid,
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn excluded_apps_match_case_and_exe_suffix() {
+        assert!(is_excluded_app("discord"));
+        assert!(is_excluded_app("Discord.exe"));
+        assert!(is_excluded_app("chrome.EXE"));
+        assert!(is_excluded_app("msedge"));
+        assert!(is_excluded_app("Starry"));
+        assert!(!is_excluded_app("eldenring"));
+        assert!(!is_excluded_app("cs2.exe"));
+        assert!(!is_excluded_app(""));
+    }
+
+    #[test]
+    fn choose_target_picks_fullscreen_game_only() {
+        let alive = |_pid: u32| true;
+        // Windowed foreground app: no target.
+        assert_eq!(choose_target(None, Some(&fg(10, "code", false)), alive), None);
+        // Fullscreen excluded app: no target.
+        assert_eq!(choose_target(None, Some(&fg(10, "discord", true)), alive), None);
+        // Fullscreen game: selected.
+        assert_eq!(
+            choose_target(None, Some(&fg(42, "eldenring", true)), alive),
+            Some(target(42, "eldenring"))
+        );
+        // No foreground window at all.
+        assert_eq!(choose_target(None, None, alive), None);
+    }
+
+    #[test]
+    fn choose_target_is_sticky_while_target_alive() {
+        let alive = |pid: u32| pid == 42;
+        let current = target(42, "eldenring");
+        // Alt-tab to a fullscreen browser or a windowed chat app keeps the game.
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(7, "chrome", true)), alive),
+            Some(current.clone())
+        );
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(8, "discord", false)), alive),
+            Some(current.clone())
+        );
+        assert_eq!(choose_target(Some(&current), None, alive), Some(current.clone()));
+        // Same game in focus stays selected.
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(42, "eldenring", true)), alive),
+            Some(current.clone())
+        );
+        // Another fullscreen game takes over.
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(55, "cs2", true)), alive),
+            Some(target(55, "cs2"))
+        );
+        // A different fullscreen excluded app does not take over.
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(7, "steam", true)), alive),
+            Some(current)
+        );
+    }
+
+    #[test]
+    fn choose_target_drops_dead_target_and_picks_replacement() {
+        let dead = |_pid: u32| false;
+        let current = target(42, "eldenring");
+        assert_eq!(choose_target(Some(&current), None, dead), None);
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(9, "notepad", true)), dead),
+            None
+        );
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(55, "cs2", true)), dead),
+            Some(target(55, "cs2"))
+        );
     }
 }

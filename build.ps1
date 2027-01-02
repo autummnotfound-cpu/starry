@@ -22,8 +22,8 @@ Copy-Item (Join-Path $root "target\release\Starry.exe") (Join-Path $dist "Starry
 
 $release = Join-Path $root "target\release"
 $lic = Join-Path (Split-Path -Parent $FfmpegBin) "LICENSE"
-# Slim package: only ffmpeg.exe ships beside Starry.exe. Clip playback falls back
-# to the system player, and the selftest verifies streams with ffmpeg itself.
+# Slim package: only ffmpeg.exe ships beside Starry.exe. It handles both capture
+# encoding and built-in clip playback decoding, and the selftest verifies streams with it.
 foreach ($stale in @("ffprobe.exe", "ffplay.exe", "Starry-Setup.zip")) {
     foreach ($dir in @($dist, $release, (Join-Path $root "dist"))) {
         $p = Join-Path $dir $stale

@@ -530,6 +530,12 @@ pub fn spawn_tray(_initial: TrayInfo, _wake: WakeFn) -> Option<(TrayHandle, Rece
     None
 }
 
+/// Linux has no tray in this build, so there is no hidden-to-tray state to
+/// return from; the window manager handles minimize/restore itself.
+pub fn tray_hide_window(_hwnd: isize) {}
+
+pub fn tray_show_window(_hwnd: isize) {}
+
 // ---------------------------------------------------------------- display / monitors
 
 fn run_quiet(program: &str, args: &[&str]) -> Option<String> {
@@ -986,10 +992,6 @@ fn launch_detached(program: &str, arg: &std::ffi::OsStr) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-}
-
-pub fn open_with_default(path: &Path) {
-    launch_detached("xdg-open", path.as_os_str());
 }
 
 pub fn open_url(url: &str) {

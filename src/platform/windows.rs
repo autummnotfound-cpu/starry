@@ -11,9 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, EnumDisplayDevicesW, EnumDisplaySettingsW, GetDC,
@@ -33,18 +36,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ITaskbarList, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowThreadProcessId, LoadIconW, PeekMessageW, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SetForegroundWindow, TrackPopupMenu,
-    UnregisterClassW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE, SM_CMONITORS,
-    SM_CXSCREEN, SM_CYSCREEN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_OVERLAPPED, IDI_APPLICATION,
+    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, UnregisterClassW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE,
+    SM_CMONITORS, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED, IDI_APPLICATION,
 };
 
 use super::{
@@ -651,6 +654,53 @@ pub fn spawn_tray(initial: TrayInfo, wake: WakeFn) -> Option<(TrayHandle, Receiv
     Some((handle, ev_rx))
 }
 
+// ---------------------------------------------------------------- tray hide/show
+
+/// CLSID_TaskbarList — ITaskbarList lets us drop the main window from the
+/// taskbar and Alt+Tab while it stays minimized (and its event loop keeps
+/// ticking, so global hotkeys are drained even with the window "in the tray").
+const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+
+fn taskbar_list() -> Option<ITaskbarList> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let list: ITaskbarList =
+            CoCreateInstance(&CLSID_TASKBAR_LIST, None, CLSCTX_ALL).ok()?;
+        list.HrInit().ok()?;
+        Some(list)
+    }
+}
+
+/// Hide the main window from the taskbar / Alt+Tab. The window stays alive and
+/// minimized so eframe keeps calling `update`, which drains the hotkey channel.
+pub fn tray_hide_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Some(list) = taskbar_list() {
+        unsafe {
+            let _ = list.DeleteTab(HWND(hwnd as *mut c_void));
+        }
+    }
+}
+
+/// Put the main window back on the taskbar and bring it to the foreground.
+pub fn tray_show_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Some(list) = taskbar_list() {
+        unsafe {
+            let _ = list.AddTab(HWND(hwnd as *mut c_void));
+        }
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut c_void);
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
 // ---------------------------------------------------------------- display
 
 pub fn monitor_count() -> u32 {
@@ -865,13 +915,6 @@ impl ResourceSampler {
 }
 
 // ---------------------------------------------------------------- shell helpers
-
-pub fn open_with_default(path: &Path) {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .spawn();
-}
 
 pub fn open_url(url: &str) {
     let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();

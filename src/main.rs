@@ -6,6 +6,7 @@ mod capture;
 mod clips;
 mod config;
 mod platform;
+mod player;
 mod recording;
 mod selftest;
 

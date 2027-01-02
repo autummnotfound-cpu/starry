@@ -35,7 +35,7 @@ impl Segment {
 pub fn encoder_args(encoder: &str, bitrate_mbps: u32) -> Vec<String> {
     let b = format!("{bitrate_mbps}M");
     let s = |v: &str| v.split_whitespace().map(|x| x.to_string()).collect::<Vec<_>>();
-    match encoder {
+    let mut v = match encoder {
         "h264_amf" => {
             // Lean AMF session: no pre-analysis/pre-encode lookahead buffers and a
             // shallow async queue cut ffmpeg's working set roughly in half while the
@@ -68,7 +68,13 @@ pub fn encoder_args(encoder: &str, bitrate_mbps: u32) -> Vec<String> {
             v.push(bufsize);
             v
         }
-    }
+    };
+    // Desktop capture (ddagrab) delivers frames only when the screen changes,
+    // which leaves gaps in the PTS timeline and makes clips stutter on playback.
+    // Pinning the output to constant 60 fps fills those gaps with duplicate
+    // frames so every clip has a uniform 1/60 s frame timeline.
+    v.extend(["-r", "60", "-fps_mode", "cfr"].map(String::from));
+    v
 }
 
 /// Probe encoders in preference order with a short real encode. AMF/NVENC/QSV
