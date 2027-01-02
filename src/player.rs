@@ -443,6 +443,23 @@ fn audio_render_worker(
     }
 }
 
+/// Linux render backends, in preference order. PipeWire first (modern desktop
+/// default), ALSA `aplay` second (bare boxes and PulseAudio-only setups where
+/// `pw-play` is absent or cannot connect).
+#[cfg(target_os = "linux")]
+const LINUX_RENDER_BACKENDS: &[(&str, &[&str])] = &[
+    (
+        "pw-play",
+        &["--format=s16", "--rate=48000", "--channels=2", "-"],
+    ),
+    (
+        "aplay",
+        &[
+            "-q", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2", "-",
+        ],
+    ),
+];
+
 #[cfg(target_os = "linux")]
 fn audio_render_worker(
     q: Arc<Mutex<AudioQueue>>,
@@ -450,70 +467,154 @@ fn audio_render_worker(
     stop: Arc<AtomicBool>,
     volume: Arc<AtomicU32>,
 ) {
-    let spawn = |prog: &str, args: &[&str]| {
+    run_linux_render_with_backends(LINUX_RENDER_BACKENDS, &q, &playing, &stop, &volume);
+}
+
+/// Pump queued PCM into the first render backend that stays alive. A backend
+/// that cannot spawn, or dies before proving it accepts a stream, falls through
+/// to the next one; a backend that had been streaming for a while (device
+/// hotplug, audio server restart) gets a 200 ms pause and one fresh start before
+/// the next backend is tried. Returns when stop is set or every backend failed.
+#[cfg(target_os = "linux")]
+fn run_linux_render_with_backends(
+    backends: &[(&str, &[&str])],
+    q: &Mutex<AudioQueue>,
+    playing: &AtomicBool,
+    stop: &AtomicBool,
+    volume: &AtomicU32,
+) {
+    // 20 ms chunks; the audio server's pipe backpressure provides the pacing.
+    const CHUNK_FRAMES: usize = 960;
+    // A stream that accepted this many 20 ms chunks (600 ms) was healthy;
+    // dying after that is treated as a transient backend reset, not a bad
+    // backend. A 64 KiB pipe buffers ~17 chunks, so a binary that exits without
+    // reading its stdin fails the write well before this threshold.
+    const HEALTHY_CHUNKS: u32 = 30;
+    let mut chunk: Vec<i16> = vec![0; CHUNK_FRAMES * AUDIO_CHANNELS];
+    let mut bytes: Vec<u8> = Vec::with_capacity(CHUNK_FRAMES * AUDIO_BYTES_PER_FRAME);
+    let mut idx = 0usize;
+    while idx < backends.len() && !stop.load(Ordering::Relaxed) {
+        let (prog, args) = backends[idx];
         let mut cmd = Command::new(prog);
         cmd.args(args);
         platform::hide_console(&mut cmd);
-        cmd.stdin(Stdio::piped())
+        let child = cmd
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-    };
-    let child = spawn(
-        "pw-play",
-        &["--format=s16", "--rate=48000", "--channels=2", "-"],
-    )
-    .or_else(|_| {
-        spawn(
-            "aplay",
-            &[
-                "-q",
-                "-t",
-                "raw",
-                "-f",
-                "S16_LE",
-                "-r",
-                "48000",
-                "-c",
-                "2",
-                "-",
-            ],
-        )
-    });
-    let Ok(mut child) = child else {
-        return;
-    };
-    let Some(mut stdin) = child.stdin.take() else {
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(_) => {
+                idx += 1;
+                continue;
+            }
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            idx += 1;
+            continue;
+        };
+        let mut chunks_written: u32 = 0;
+        while !stop.load(Ordering::Relaxed) {
+            chunk.fill(0);
+            if playing.load(Ordering::Relaxed) {
+                let gain = f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+                let mut ql = q.lock().unwrap();
+                let want = chunk.len().min(ql.samples.len() & !1);
+                for (i, s) in ql.samples.drain(..want).enumerate() {
+                    chunk[i] = (s as f32 * gain) as i16;
+                }
+            }
+            bytes.clear();
+            for s in &chunk {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            if stdin.write_all(&bytes).is_err() {
+                break;
+            }
+            chunks_written = chunks_written.saturating_add(1);
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(stdin);
         let _ = child.kill();
         let _ = child.wait();
-        return;
-    };
-    // 20 ms chunks; the audio server's pipe backpressure provides the pacing.
-    const CHUNK_FRAMES: usize = 960;
-    let mut chunk: Vec<i16> = vec![0; CHUNK_FRAMES * AUDIO_CHANNELS];
-    let mut bytes: Vec<u8> = Vec::with_capacity(CHUNK_FRAMES * AUDIO_BYTES_PER_FRAME);
-    while !stop.load(Ordering::Relaxed) {
-        chunk.fill(0);
-        if playing.load(Ordering::Relaxed) {
-            let gain = f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-            let mut ql = q.lock().unwrap();
-            let want = chunk.len().min(ql.samples.len() & !1);
-            for (i, s) in ql.samples.drain(..want).enumerate() {
-                chunk[i] = (s as f32 * gain) as i16;
-            }
-        }
-        bytes.clear();
-        for s in &chunk {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        if stdin.write_all(&bytes).is_err() {
+        if stop.load(Ordering::Relaxed) {
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        if chunks_written >= HEALTHY_CHUNKS {
+            // Backend was streaming and then went away (server restart, device
+            // change): give it a moment, retry the same backend; a failed retry
+            // writes fewer chunks and advances to the next backend below.
+            thread::sleep(Duration::from_millis(200));
+        } else {
+            idx += 1;
+        }
     }
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn linux_renderer_falls_back_to_next_backend() {
+        let dir = std::env::temp_dir().join(format!(
+            "starry-player-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad-play");
+        let good = dir.join("good-play");
+        let out = dir.join("out.raw");
+        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(&good, "#!/bin/sh\nexec cat > \"$1\"\n").unwrap();
+        for p in [&bad, &good] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bad_s = bad.to_str().unwrap().to_string();
+        let good_s = good.to_str().unwrap().to_string();
+        let out_s = out.to_str().unwrap().to_string();
+        let backends: [(&str, &[&str]); 2] = [(&bad_s, &[]), (&good_s, &[&out_s])];
+
+        let q = Mutex::new(AudioQueue {
+            gen: 1,
+            samples: VecDeque::new(),
+        });
+        let playing = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let volume = AtomicU32::new(1.0f32.to_bits());
+        thread::scope(|s| {
+            s.spawn(|| run_linux_render_with_backends(&backends, &q, &playing, &stop, &volume));
+            // Keep the queue fed: the dying first backend may swallow the
+            // first chunk before its pipe breaks, so the fallback must still
+            // receive real samples once it takes over.
+            for _ in 0..40 {
+                {
+                    let mut ql = q.lock().unwrap();
+                    ql.samples
+                        .extend(std::iter::repeat(1000i16).take(960 * AUDIO_CHANNELS));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let raw = std::fs::read(&out).unwrap_or_default();
+        assert!(
+            raw.len() >= 960 * AUDIO_BYTES_PER_FRAME,
+            "fallback backend wrote {} bytes",
+            raw.len()
+        );
+        assert!(
+            raw.chunks_exact(2)
+                .any(|b| i16::from_le_bytes([b[0], b[1]]) == 1000),
+            "queued samples never reached the fallback backend"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

@@ -11,6 +11,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Margin, RichText,
     Stroke, TextureHandle, Vec2,
 };
+#[cfg(windows)]
 use raw_window_handle::HasWindowHandle;
 
 use crate::audio::{AudioService, AudioStatus};
@@ -2431,7 +2432,7 @@ impl StarryApp {
                 );
             });
             ui.label(
-                RichText::new("Records just the game in focus — music, chat and browsers stay out. Falls back to all desktop audio when no game is fullscreen or its audio can't be isolated.")
+                RichText::new("Records just the game in focus (windowed or fullscreen) — music, chat and browsers stay out. Falls back to all desktop audio when no game is in focus or its audio can't be isolated.")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -5813,7 +5814,7 @@ fn wizard_ready(
                     ui.label(label_semibold(12.5, TEXT, "Game audio only"));
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Record just the focused fullscreen game — music, chat and browsers stay out. Falls back to desktop audio when no game is in focus.")
+                            RichText::new("Record just the focused game, windowed or fullscreen — music, chat and browsers stay out. Falls back to desktop audio when no game is in focus.")
                                 .size(11.5)
                                 .color(MUTED),
                         )

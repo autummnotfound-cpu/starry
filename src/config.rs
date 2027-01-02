@@ -66,9 +66,10 @@ pub struct Config {
     pub start_with_login: bool,
     /// Capture the default microphone and mix it with the system audio.
     pub record_mic: bool,
-    /// Capture only the focused fullscreen game's audio (per-process loopback)
-    /// instead of every sound on the desktop. Falls back to desktop audio when
-    /// no game is in focus or the game's audio cannot be isolated.
+    /// Capture only the focused game's audio, windowed or fullscreen
+    /// (per-process loopback), instead of every sound on the desktop. Falls
+    /// back to desktop audio when no game is in focus or the game's audio
+    /// cannot be isolated.
     pub game_audio_only: bool,
 }
 

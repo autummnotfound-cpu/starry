@@ -19,11 +19,7 @@ use std::sync::mpsc;
 #[cfg(windows)]
 use windows::core::{w, GUID, Interface, PWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, RECT};
-#[cfg(windows)]
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
@@ -49,9 +45,7 @@ use windows::Win32::System::Threading::{
 #[cfg(windows)]
 use windows::Win32::System::Variant::VT_BLOB;
 #[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -78,7 +72,7 @@ pub enum AudioStatus {
     Disabled,
 }
 
-/// A process whose audio is being isolated (the focused fullscreen game).
+/// A process whose audio is being isolated (the focused game or app).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct GameTarget {
@@ -86,22 +80,21 @@ pub struct GameTarget {
     pub name: String,
 }
 
-/// The process that owns the foreground window, and whether its window covers
-/// the monitor it sits on.
+/// The process that owns the foreground window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct ForegroundApp {
     pub pid: u32,
     pub name: String,
-    pub fullscreen: bool,
 }
 
-/// Lowercase executable stems that never count as a game even when their
-/// window covers the whole screen: shell surfaces, browsers, launchers, chat,
-/// media players and the tools people alt-tab to between rounds.
+/// Lowercase executable stems that never count as a game: shell surfaces,
+/// browsers, launchers, chat, media players, editors and office/document apps
+/// people alt-tab to between rounds or leave open beside a windowed game.
 #[cfg_attr(not(windows), allow(dead_code))]
 const AUDIO_EXCLUDED_APPS: &[&str] = &[
     "starry",
+    "electron",
     "explorer",
     "progman",
     "workerw",
@@ -151,6 +144,9 @@ const AUDIO_EXCLUDED_APPS: &[&str] = &[
     "devenv",
     "notepad",
     "notepad++",
+    "notepad3",
+    "wordpad",
+    "write",
     "windowsterminal",
     "wt",
     "powershell",
@@ -163,6 +159,32 @@ const AUDIO_EXCLUDED_APPS: &[&str] = &[
     "calculatorapp",
     "taskmgr",
     "control",
+    "winword",
+    "excel",
+    "powerpnt",
+    "outlook",
+    "onenote",
+    "msaccess",
+    "mspub",
+    "visio",
+    "notion",
+    "sublime_text",
+    "idea64",
+    "pycharm64",
+    "webstorm64",
+    "clion64",
+    "rider64",
+    "studio64",
+    "androidstudio",
+    "mintty",
+    "wezterm",
+    "alacritty",
+    "thunderbird",
+    "signal",
+    "viber",
+    "7zfm",
+    "winrar",
+    "everything",
 ];
 
 /// True when the executable name is on the never-a-game list.
@@ -175,9 +197,11 @@ pub fn is_excluded_app(name: &str) -> bool {
 
 /// Decide which process per-process loopback should follow.
 ///
-/// Sticky by design: a live target keeps capture until it exits or a different
-/// non-excluded app takes the foreground in fullscreen. Alt-tabbing to a chat
-/// window or the desktop never drops the game's audio.
+/// Any foreground app that is not on the excluded list qualifies, so windowed
+/// games are isolated the same way fullscreen ones are. Sticky by design: a
+/// live target keeps capture until it exits or a different non-excluded app
+/// takes the foreground. Alt-tabbing to a chat, browser, media or desktop
+/// window never drops the game's audio.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn choose_target(
     current: Option<&GameTarget>,
@@ -186,7 +210,7 @@ pub fn choose_target(
 ) -> Option<GameTarget> {
     let current = current.filter(|t| alive(t.pid));
     if let Some(fg) = fg {
-        if fg.fullscreen && !is_excluded_app(&fg.name) {
+        if !is_excluded_app(&fg.name) {
             if current.as_ref().map(|t| t.pid) == Some(fg.pid) {
                 return current.cloned();
             }
@@ -285,6 +309,16 @@ impl AudioRing {
         }
         self.buf = next;
         self.cap_frames = new_cap;
+    }
+
+    /// Drop history older than the newest written frame. The anchor and
+    /// absolute frame indices stay intact, so spans before the cut read back as
+    /// silence (not samples from a previous capture source) while an in-progress
+    /// long recording stays aligned. Called whenever the capture source
+    /// switches, so a clip made right after switching carries no old-source
+    /// audio from the rolling history.
+    pub fn flush_history(&mut self) {
+        self.valid_start = self.valid_start.max(self.write_frame);
     }
 
     pub fn qpc_to_frame(&self, qpc: i64) -> Option<i64> {
@@ -579,8 +613,9 @@ impl AudioService {
     /// Start loopback capture with a ring sized for `ring_secs` seconds of audio.
     /// When `record_mic` is true the default capture endpoint is recorded in
     /// parallel into a second ring and mixed in on read. When `game_audio_only`
-    /// is true the system ring follows the focused fullscreen game's process
-    /// tree (Windows) and falls back to desktop audio when no game is in focus.
+    /// is true the system ring follows the focused game's process tree
+    /// (Windows, windowed or fullscreen) and falls back to desktop audio when no
+    /// game is in focus.
     pub fn start_with_ring(ring_secs: u64, record_mic: bool, game_audio_only: bool) -> Self {
         let freq = qpc_freq();
         let ring = Arc::new(Mutex::new(AudioRing::with_seconds(freq, ring_secs)));
@@ -935,7 +970,13 @@ unsafe fn run_loopback(
     client
         .Start()
         .map_err(|e| format!("start loopback capture: {e}"))?;
-    ring.lock().unwrap().seed_anchor(qpc_now());
+    {
+        let mut r = ring.lock().unwrap();
+        r.seed_anchor(qpc_now());
+        // New source (game -> desktop or runtime toggle): drop the old
+        // source's buffered audio so the next clip cannot mix the two.
+        r.flush_history();
+    }
 
     {
         let mut st = status.lock().unwrap();
@@ -1150,8 +1191,9 @@ fn process_name(pid: u32) -> Option<String> {
     }
 }
 
-/// Foreground window's process and whether its window covers the monitor's
-/// full bounds (borderless fullscreen and exclusive fullscreen both qualify).
+/// Foreground window's owning process. Window size is deliberately not part of
+/// the decision: windowed games isolate exactly like fullscreen ones, while the
+/// excluded-app list filters out the desktop, browsers, chat and media players.
 #[cfg(windows)]
 fn foreground_app() -> Option<ForegroundApp> {
     unsafe {
@@ -1165,31 +1207,7 @@ fn foreground_app() -> Option<ForegroundApp> {
             return None;
         }
         let name = process_name(pid)?;
-        let mut rect = RECT::default();
-        let fullscreen = if GetWindowRect(hwnd, &mut rect).is_ok() {
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let m = mi.rcMonitor;
-                let w = rect.right - rect.left;
-                let h = rect.bottom - rect.top;
-                let mw = m.right - m.left;
-                let mh = m.bottom - m.top;
-                w >= mw && h >= mh && rect.left <= m.left && rect.top <= m.top
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        Some(ForegroundApp {
-            pid,
-            name,
-            fullscreen,
-        })
+        Some(ForegroundApp { pid, name })
     }
 }
 
@@ -1229,6 +1247,11 @@ unsafe fn run_game_loopback(
     client
         .Start()
         .map_err(|e| format!("start process loopback: {e}"))?;
+    {
+        // Switching from desktop (or another game) to this process: drop the
+        // old source's history so the first clip after the switch is game-only.
+        ring.lock().unwrap().flush_history();
+    }
 
     {
         let mut st = status.lock().unwrap();
@@ -1302,9 +1325,9 @@ unsafe fn run_game_loopback(
 }
 
 /// System-audio entry point. Desktop mode runs one loopback for the session.
-/// Game mode supervises the target: sticky to the focused fullscreen game
-/// while it lives, desktop fallback with a status note when no game is in
-/// focus or the game's process audio could not be isolated.
+/// Game mode supervises the target: sticky to the focused game (windowed or
+/// fullscreen) while it lives, desktop fallback with a status note when no
+/// game is in focus or the game's process audio could not be isolated.
 #[cfg(windows)]
 unsafe fn run_capture(
     ring: Arc<Mutex<AudioRing>>,
@@ -1337,13 +1360,23 @@ unsafe fn run_capture(
                 let pid = t.pid;
                 match activate_process_client(pid) {
                     Ok(client) => {
+                        // Re-evaluate the target while streaming: another
+                        // non-excluded app taking the foreground ends this
+                        // capture so the supervisor switches to it, while
+                        // alt-tabbing to an excluded app keeps the game sticky.
+                        let t_keep = t.clone();
+                        let keep = move || {
+                            choose_target(Some(&t_keep), foreground_app().as_ref(), process_alive)
+                                .map(|n| n.pid)
+                                == Some(pid)
+                        };
                         let res = run_game_loopback(
                             client,
                             &t.name,
                             ring.clone(),
                             status.clone(),
                             &stop,
-                            &|| process_alive(pid),
+                            &keep,
                             freq,
                         );
                         if res.is_err() {
@@ -1357,7 +1390,8 @@ unsafe fn run_capture(
             }
             Some(t) => {
                 // This process could not be isolated: play the desktop mix and
-                // say so until the target changes or exits.
+                // say so until the target changes or exits. run_loopback
+                // flushes old captured history on entry.
                 let pid = t.pid;
                 let t_keep = t.clone();
                 let keep = move || {
@@ -1370,7 +1404,7 @@ unsafe fn run_capture(
             }
             None => {
                 // Keep the desktop mix while nothing is in focus; hand off as
-                // soon as a fullscreen game appears.
+                // soon as a game or other non-excluded app takes the foreground.
                 let keep = || {
                     choose_target(None, foreground_app().as_ref(), process_alive).is_none()
                 };
@@ -1818,11 +1852,10 @@ mod tests {
         assert!(desktop.iter().all(|&s| s == f32_to_i16(0.75)));
     }
 
-    fn fg(pid: u32, name: &str, fullscreen: bool) -> ForegroundApp {
+    fn fg(pid: u32, name: &str) -> ForegroundApp {
         ForegroundApp {
             pid,
             name: name.to_string(),
-            fullscreen,
         }
     }
 
@@ -1846,15 +1879,23 @@ mod tests {
     }
 
     #[test]
-    fn choose_target_picks_fullscreen_game_only() {
+    fn choose_target_picks_foreground_app_except_excluded() {
         let alive = |_pid: u32| true;
-        // Windowed foreground app: no target.
-        assert_eq!(choose_target(None, Some(&fg(10, "code", false)), alive), None);
-        // Fullscreen excluded app: no target.
-        assert_eq!(choose_target(None, Some(&fg(10, "discord", true)), alive), None);
+        // Windowed game: selected (no fullscreen requirement).
+        assert_eq!(
+            choose_target(None, Some(&fg(42, "minecraft")), alive),
+            Some(target(42, "minecraft"))
+        );
+        // Excluded apps are never targets, windowed or fullscreen.
+        assert_eq!(choose_target(None, Some(&fg(10, "code")), alive), None);
+        assert_eq!(choose_target(None, Some(&fg(10, "discord")), alive), None);
+        assert_eq!(choose_target(None, Some(&fg(10, "chrome")), alive), None);
+        assert_eq!(choose_target(None, Some(&fg(10, "explorer")), alive), None);
+        assert_eq!(choose_target(None, Some(&fg(10, "winword")), alive), None);
+        assert_eq!(choose_target(None, Some(&fg(10, "electron")), alive), None);
         // Fullscreen game: selected.
         assert_eq!(
-            choose_target(None, Some(&fg(42, "eldenring", true)), alive),
+            choose_target(None, Some(&fg(42, "eldenring")), alive),
             Some(target(42, "eldenring"))
         );
         // No foreground window at all.
@@ -1865,29 +1906,33 @@ mod tests {
     fn choose_target_is_sticky_while_target_alive() {
         let alive = |pid: u32| pid == 42;
         let current = target(42, "eldenring");
-        // Alt-tab to a fullscreen browser or a windowed chat app keeps the game.
+        // Alt-tab to a browser, chat, media player or desktop keeps the game.
         assert_eq!(
-            choose_target(Some(&current), Some(&fg(7, "chrome", true)), alive),
+            choose_target(Some(&current), Some(&fg(7, "chrome")), alive),
             Some(current.clone())
         );
         assert_eq!(
-            choose_target(Some(&current), Some(&fg(8, "discord", false)), alive),
+            choose_target(Some(&current), Some(&fg(8, "discord")), alive),
+            Some(current.clone())
+        );
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(7, "spotify")), alive),
             Some(current.clone())
         );
         assert_eq!(choose_target(Some(&current), None, alive), Some(current.clone()));
         // Same game in focus stays selected.
         assert_eq!(
-            choose_target(Some(&current), Some(&fg(42, "eldenring", true)), alive),
+            choose_target(Some(&current), Some(&fg(42, "eldenring")), alive),
             Some(current.clone())
         );
-        // Another fullscreen game takes over.
+        // Another non-excluded app takes over, windowed or fullscreen.
         assert_eq!(
-            choose_target(Some(&current), Some(&fg(55, "cs2", true)), alive),
+            choose_target(Some(&current), Some(&fg(55, "cs2")), alive),
             Some(target(55, "cs2"))
         );
-        // A different fullscreen excluded app does not take over.
+        // Excluded apps never take over.
         assert_eq!(
-            choose_target(Some(&current), Some(&fg(7, "steam", true)), alive),
+            choose_target(Some(&current), Some(&fg(7, "steam")), alive),
             Some(current)
         );
     }
@@ -1898,12 +1943,42 @@ mod tests {
         let current = target(42, "eldenring");
         assert_eq!(choose_target(Some(&current), None, dead), None);
         assert_eq!(
-            choose_target(Some(&current), Some(&fg(9, "notepad", true)), dead),
+            choose_target(Some(&current), Some(&fg(9, "notepad")), dead),
             None
         );
         assert_eq!(
-            choose_target(Some(&current), Some(&fg(55, "cs2", true)), dead),
+            choose_target(Some(&current), Some(&fg(55, "cs2")), dead),
             Some(target(55, "cs2"))
         );
+        // A windowed replacement is picked when the old target dies.
+        assert_eq!(
+            choose_target(Some(&current), Some(&fg(77, "minecraft")), dead),
+            Some(target(77, "minecraft"))
+        );
+    }
+
+    #[test]
+    fn flush_history_drops_old_audio_but_keeps_timeline() {
+        let anchor = 2_000_000i64;
+        let mut ring = AudioRing::with_seconds(FREQ, MIN_RING_SECONDS);
+        ring.seed_anchor(anchor);
+        ring.write_packet(anchor, &dc(480, 0.25)); // frames 0..480
+        ring.flush_history();
+        // Old 480 frames read back as silence, but the anchor is unchanged.
+        let old = ring.read_frames(0, 480);
+        assert!(old.iter().all(|&s| s == 0));
+        assert_eq!(ring.written_frame(), 480);
+        assert_eq!(ring.qpc_to_frame(anchor), Some(0));
+        // New audio written after the cut still lands on the same timeline.
+        let next_qpc = anchor + 100_000; // 480 frames later
+        ring.write_packet(next_qpc, &dc(480, -0.5));
+        let out = ring.read_frames(0, 960);
+        assert!(out[..480 * CHANNELS].iter().all(|&s| s == 0));
+        let val = f32_to_i16(-0.5);
+        assert!(out[480 * CHANNELS..].iter().all(|&s| s == val));
+        // Flushing before any anchor/write is harmless.
+        let mut fresh = AudioRing::with_seconds(FREQ, MIN_RING_SECONDS);
+        fresh.flush_history();
+        assert_eq!(fresh.written_frame(), 0);
     }
 }
