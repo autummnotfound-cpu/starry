@@ -17,6 +17,47 @@ pub const MAX_KEEP_SECS: usize = 300;
 pub const DEFAULT_BITRATE_MBPS: u32 = 30;
 pub const MIN_BITRATE_MBPS: u32 = 10;
 pub const MAX_BITRATE_MBPS: u32 = 60;
+
+/// One quality tier in Settings; `bitrate_mbps` stays the value stored in the
+/// config file so existing configs and the migration keep working.
+pub struct QualityPreset {
+    pub label: &'static str,
+    pub mbps: u32,
+    pub blurb: &'static str,
+}
+
+pub const QUALITY_PRESETS: [QualityPreset; 4] = [
+    QualityPreset {
+        label: "Low",
+        mbps: 10,
+        blurb: "Smallest files, good for light scenes",
+    },
+    QualityPreset {
+        label: "Medium",
+        mbps: 20,
+        blurb: "Balanced size and clarity",
+    },
+    QualityPreset {
+        label: "High",
+        mbps: 30,
+        blurb: "Sharp in fast motion (default)",
+    },
+    QualityPreset {
+        label: "Ultra",
+        mbps: 45,
+        blurb: "Closest to lossless, largest files",
+    },
+];
+
+/// Name of the matching tier, or "Custom" for a hand-edited bitrate that is
+/// not one of the presets.
+pub fn quality_name(bitrate_mbps: u32) -> &'static str {
+    QUALITY_PRESETS
+        .iter()
+        .find(|p| p.mbps == bitrate_mbps)
+        .map(|p| p.label)
+        .unwrap_or("Custom")
+}
 /// Bumped whenever `normalize` must rewrite a value a previous release saved.
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -384,6 +425,19 @@ mod tests {
         let mut cfg: Config = serde_json::from_str(r#"{"config_version": 1, "bitrate_mbps": 20}"#).unwrap();
         cfg.normalize();
         assert_eq!(cfg.bitrate_mbps, 20);
+    }
+
+    #[test]
+    fn quality_presets_are_ordered_and_in_range() {
+        let mut prev = 0;
+        for p in QUALITY_PRESETS.iter() {
+            assert!(p.mbps > prev);
+            assert!(p.mbps >= MIN_BITRATE_MBPS && p.mbps <= MAX_BITRATE_MBPS);
+            assert_eq!(quality_name(p.mbps), p.label);
+            prev = p.mbps;
+        }
+        assert!(QUALITY_PRESETS.iter().any(|p| p.mbps == DEFAULT_BITRATE_MBPS));
+        assert_eq!(quality_name(25), "Custom");
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and audio — the game you are playing (or desktop output) and, optionally, your microphone — saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play right inside Starry. Windows builds as **Star Edition**; Linux builds as **Jeremy Version**.
 
+## What's new in v1.7.3
+
+- **Quality presets instead of a raw bitrate slider**: Settings → Capture → Quality now offers four one-click tiers — **Low** (10 Mbps), **Medium** (20 Mbps), **High** (30 Mbps, default), **Ultra** (45 Mbps) — with the active tier highlighted and a one-line note showing its bitrate and what it is for. The Home/status readout shows the tier name with the bitrate (`High · 30 Mbps CBR`).
+- **Config stays compatible**: `bitrate_mbps` is still what is stored and clamped (10–60), the v0 20 → 30 migration is unchanged, and a hand-edited in-between value shows as `Custom · <N> Mbps CBR` with no tier selected. New test checks the presets are ordered, in range, and include the default (26 local unit tests on Windows).
+
 ## What's new in v1.7.2
 
 - **Sharper default bitrate**: clips now record at **30 Mbps CBR** instead of 20 Mbps, and the Settings slider spans 10–60 Mbps. On a real 15 s capture 30 Mbps raised luma SSIM from 0.9941 to 0.9963 at the same encode time. Existing configs saved by older versions with the old 20 Mbps default are lifted to 30 Mbps once; any other chosen bitrate, and any choice made from this version on, is kept as set.

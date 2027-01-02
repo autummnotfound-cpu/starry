@@ -23,8 +23,8 @@ use crate::clips::{
     Staged, DEFAULT_FILENAME_FORMAT, THUMB_H, THUMB_W,
 };
 use crate::config::{
-    default_clips_dir, local_dir, ClipSlot, Config, CLIP_COUNT, MAX_BITRATE_MBPS, MAX_CLIP_SECS,
-    MIN_BITRATE_MBPS, MIN_CLIP_SECS,
+    default_clips_dir, local_dir, quality_name, ClipSlot, Config, CLIP_COUNT, MAX_BITRATE_MBPS,
+    MAX_CLIP_SECS, MIN_BITRATE_MBPS, MIN_CLIP_SECS, QUALITY_PRESETS,
 };
 use crate::platform::{
     self, chord_from_parts, find_ffmpeg, foreground_game_label, monitor_count, monitor_label,
@@ -2155,7 +2155,11 @@ impl StarryApp {
                 kv(ui, "Encoder", &encoder_line);
                 kv(ui, "Format", "1920×1080 · 60 fps · H.264");
                 kv(ui, "Display", &display_summary(cfg.monitor));
-                kv(ui, "Bitrate", &format!("{} Mbps CBR", cfg.bitrate_mbps));
+                kv(
+                    ui,
+                    "Quality",
+                    &format!("{} · {} Mbps CBR", quality_name(cfg.bitrate_mbps), cfg.bitrate_mbps),
+                );
                 kv(ui, "Replay buffer", &format!("{} s on disk", cfg.keep_segments));
                 kv(ui, "Audio", &audio_line);
                 kv(ui, "Microphone", &mic_line);
@@ -2403,19 +2407,23 @@ impl StarryApp {
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Bitrate").size(13.0).color(MUTED));
-                ui.add(
-                    egui::Slider::new(
-                        &mut self.cfg.bitrate_mbps,
-                        MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS,
-                    )
-                    .suffix(" Mbps"),
-                );
-                ui.label(
-                    RichText::new("Higher looks sharper; files are bigger.")
-                        .size(12.0)
-                        .color(MUTED),
-                );
+                ui.label(RichText::new("Quality").size(13.0).color(MUTED));
+                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for preset in QUALITY_PRESETS.iter() {
+                    let selected = self.cfg.bitrate_mbps == preset.mbps;
+                    if choice_button(ui, preset.label, selected).clicked() {
+                        self.cfg.bitrate_mbps = preset.mbps;
+                    }
+                }
+                let detail = match QUALITY_PRESETS
+                    .iter()
+                    .find(|p| p.mbps == self.cfg.bitrate_mbps)
+                {
+                    Some(p) => format!("{} Mbps CBR — {}", p.mbps, p.blurb),
+                    None => format!("{} Mbps CBR", self.cfg.bitrate_mbps),
+                };
+                ui.label(RichText::new(detail).size(12.0).color(MUTED));
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Buffer").size(13.0).color(MUTED));
@@ -3679,6 +3687,8 @@ enum Btn {
     Danger,
     Violet,
     Subtle,
+    /// Toggle-style preset pill; `true` paints it as the active choice.
+    Choice(bool),
 }
 
 fn button_ex(
@@ -3801,6 +3811,39 @@ fn button_ex(
                 )
             }
         }
+        Btn::Choice(selected) => {
+            if !enabled {
+                (CARD, CARD, BORDER_SOFT, DIM)
+            } else if selected {
+                if hovered {
+                    (
+                        Color32::from_rgb(108, 148, 255),
+                        Color32::from_rgb(78, 116, 246),
+                        Color32::from_rgb(176, 196, 255),
+                        Color32::WHITE,
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(92, 130, 255),
+                        Color32::from_rgb(64, 100, 232),
+                        Color32::from_rgb(142, 168, 255),
+                        Color32::WHITE,
+                    )
+                }
+            } else if pressed {
+                let c = Color32::from_rgb(24, 36, 70);
+                (c, c, ACCENT, TEXT)
+            } else if hovered {
+                (
+                    Color32::from_rgb(34, 48, 90),
+                    Color32::from_rgb(27, 39, 76),
+                    Color32::from_rgb(78, 104, 178),
+                    Color32::WHITE,
+                )
+            } else {
+                (CARD_HI, CARD_HI, BORDER, TEXT)
+            }
+        }
         Btn::Subtle => {
             if !enabled {
                 (
@@ -3897,6 +3940,10 @@ fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     button_ex(ui, text, Btn::Danger, true, 0.0, 34.0)
+}
+
+fn choice_button(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    button_ex(ui, text, Btn::Choice(selected), true, 0.0, 32.0)
 }
 
 // ------------------------------------------------------------------ tiles / rows
