@@ -23,7 +23,8 @@ use crate::clips::{
     Staged, DEFAULT_FILENAME_FORMAT, THUMB_H, THUMB_W,
 };
 use crate::config::{
-    default_clips_dir, local_dir, ClipSlot, Config, CLIP_COUNT, MAX_CLIP_SECS, MIN_CLIP_SECS,
+    default_clips_dir, local_dir, ClipSlot, Config, CLIP_COUNT, MAX_BITRATE_MBPS, MAX_CLIP_SECS,
+    MIN_BITRATE_MBPS, MIN_CLIP_SECS,
 };
 use crate::platform::{
     self, chord_from_parts, find_ffmpeg, foreground_game_label, monitor_count, monitor_label,
@@ -1324,7 +1325,10 @@ impl StarryApp {
         }
         self.cfg.clips_dir = dir_text;
         self.cfg.monitor = self.cfg.monitor.min(monitor_count().saturating_sub(1));
-        self.cfg.bitrate_mbps = self.cfg.bitrate_mbps.clamp(10, 40);
+        self.cfg.bitrate_mbps = self
+            .cfg
+            .bitrate_mbps
+            .clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS);
         self.cfg.normalize();
 
         let old = self.saved_cfg.clone();
@@ -2400,7 +2404,13 @@ impl StarryApp {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Bitrate").size(13.0).color(MUTED));
-                ui.add(egui::Slider::new(&mut self.cfg.bitrate_mbps, 10..=40).suffix(" Mbps"));
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.cfg.bitrate_mbps,
+                        MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS,
+                    )
+                    .suffix(" Mbps"),
+                );
                 ui.label(
                     RichText::new("Higher looks sharper; files are bigger.")
                         .size(12.0)

@@ -2,6 +2,14 @@
 
 1080p60 instant replay clipper for Windows and Linux. Starry keeps a rolling buffer of your screen and audio — the game you are playing (or desktop output) and, optionally, your microphone — saves clips on hotkeys (default 15 / 30 / 60 seconds, all editable), and records unlimited long-form video to MP4. Clips land in a normal folder, show thumbnails in the Clips library, and play right inside Starry. Windows builds as **Star Edition**; Linux builds as **Jeremy Version**.
 
+## What's new in v1.7.2
+
+- **Sharper default bitrate**: clips now record at **30 Mbps CBR** instead of 20 Mbps, and the Settings slider spans 10–60 Mbps. On a real 15 s capture 30 Mbps raised luma SSIM from 0.9941 to 0.9963 at the same encode time. Existing configs saved by older versions with the old 20 Mbps default are lifted to 30 Mbps once; any other chosen bitrate, and any choice made from this version on, is kept as set.
+- **Crisp CPU-fallback downscale**: displays that do not go through the AMF video processor now scale with bicubic instead of fast bilinear (SSIM-Y 0.9992 vs 0.9954 against a Lanczos reference on a 2560×1440 desktop), on both Windows and Linux x11grab.
+- **Cleaner built-in player downscale**: the player's 1080p → 960×540 decode now uses the area filter instead of fast bilinear, with unchanged decode speed and pacing.
+- **Verified smooth capture pipeline**: end-to-end test at 60 Hz (clean 60 fps source through the exact ddagrab → AMF → CFR args, 10 segments, remuxed) produced 600 frames over 10.000 s with 579/600 frame deltas within 0.25 px of the source's exact 4.000 px/frame, and a single startup frame pair as the only outlier. No changes were needed to capture cadence, CFR, or remux.
+- **Tests**: 25 local unit tests on Windows (5 new config tests: default 30 Mbps, v0 migration of the old 20 Mbps default, v0 non-default bitrate kept, v1 manual 20 Mbps kept, 10–60 clamp).
+
 ## What's new in v1.7.1
 
 - **No stale audio after the capture target switches**: when game audio engages (or drops back to desktop, or the game changes), the rolling buffer's pre-switch history is flushed. A clip saved right after the switch starts silent before the new source begins instead of carrying up to 15 seconds of the previous source's audio. Timeline alignment is preserved, so an in-progress long recording stays in sync.

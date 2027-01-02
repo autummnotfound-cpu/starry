@@ -12,6 +12,21 @@ pub const MAX_CLIP_SECS: u32 = 300;
 pub const MIN_KEEP_SECS: usize = 60;
 pub const MAX_KEEP_SECS: usize = 300;
 
+/// 30 Mbps CBR is the sharpness sweet spot for 1080p60 AMF captures; 20 Mbps
+/// left fast motion visibly softer and 40 Mbps bought little for twice the disk.
+pub const DEFAULT_BITRATE_MBPS: u32 = 30;
+pub const MIN_BITRATE_MBPS: u32 = 10;
+pub const MAX_BITRATE_MBPS: u32 = 60;
+/// Bumped whenever `normalize` must rewrite a value a previous release saved.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Missing `config_version` means the file predates versioning (0). The
+/// container-level `#[serde(default)]` would otherwise fill in `Config::default()`
+/// and make every old file look current.
+fn legacy_config_version() -> u32 {
+    0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipSlot {
@@ -50,6 +65,9 @@ pub const DEFAULT_LONG_HOTKEY: &str = "Ctrl+Shift+R";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Schema version of the saved file; see `CONFIG_VERSION`.
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
     pub setup_complete: bool,
     pub clips_dir: String,
     pub monitor: u32,
@@ -76,10 +94,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: CONFIG_VERSION,
             setup_complete: false,
             clips_dir: default_clips_dir().to_string_lossy().to_string(),
             monitor: 0,
-            bitrate_mbps: 20,
+            bitrate_mbps: DEFAULT_BITRATE_MBPS,
             keep_segments: 75,
             ffmpeg_path: None,
             clips: default_clip_slots(),
@@ -160,7 +179,18 @@ impl Config {
 
     /// Hand-edited or old configs must not put the capture pipeline out of range.
     pub fn normalize(&mut self) {
-        self.bitrate_mbps = self.bitrate_mbps.clamp(10, 40);
+        // v0 files carry the old default of 20 Mbps even when the user never
+        // picked it, so lift that one value to the new 30 Mbps default once.
+        // Any other saved choice (and anything re-saved at v1) is kept.
+        if self.config_version < 1 && self.bitrate_mbps == 20 {
+            self.bitrate_mbps = DEFAULT_BITRATE_MBPS;
+        }
+        if self.config_version < CONFIG_VERSION {
+            self.config_version = CONFIG_VERSION;
+        }
+        self.bitrate_mbps = self
+            .bitrate_mbps
+            .clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS);
         let defaults = default_clip_slots();
         for (i, slot) in self.clips.iter_mut().enumerate() {
             slot.duration_secs = slot.duration_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
@@ -323,5 +353,48 @@ mod tests {
         cfg.clips[0].hotkey = "ctrl+alt+k".into();
         cfg.normalize();
         assert_eq!(cfg.clips[0].hotkey, "Ctrl+Alt+K");
+    }
+
+    #[test]
+    fn default_config_uses_30_mbps_at_current_version() {
+        let cfg = Config::default();
+        assert_eq!(cfg.bitrate_mbps, 30);
+        assert_eq!(cfg.config_version, CONFIG_VERSION);
+    }
+
+    #[test]
+    fn legacy_config_without_version_lifts_old_20_default() {
+        let mut cfg: Config = serde_json::from_str(r#"{"bitrate_mbps": 20}"#).unwrap();
+        assert_eq!(cfg.config_version, 0);
+        cfg.normalize();
+        assert_eq!(cfg.bitrate_mbps, 30);
+        assert_eq!(cfg.config_version, 1);
+    }
+
+    #[test]
+    fn legacy_config_keeps_other_chosen_bitrate() {
+        let mut cfg: Config = serde_json::from_str(r#"{"bitrate_mbps": 45}"#).unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.bitrate_mbps, 45);
+        assert_eq!(cfg.config_version, 1);
+    }
+
+    #[test]
+    fn versioned_config_keeps_manual_20() {
+        let mut cfg: Config = serde_json::from_str(r#"{"config_version": 1, "bitrate_mbps": 20}"#).unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.bitrate_mbps, 20);
+    }
+
+    #[test]
+    fn normalize_clamps_bitrate_to_10_through_60() {
+        let mut low = Config::default();
+        low.bitrate_mbps = 1;
+        low.normalize();
+        assert_eq!(low.bitrate_mbps, MIN_BITRATE_MBPS);
+        let mut high = Config::default();
+        high.bitrate_mbps = 999;
+        high.normalize();
+        assert_eq!(high.bitrate_mbps, MAX_BITRATE_MBPS);
     }
 }

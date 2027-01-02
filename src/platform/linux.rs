@@ -1080,7 +1080,7 @@ pub fn capture_input_args(monitor: u32, _encoder: &str) -> Vec<String> {
     args.push(input);
     args.push("-vf".into());
     args.push(
-        "scale=1920:1080:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
+        "scale=1920:1080:flags=bicubic:force_original_aspect_ratio=decrease,\
 pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,format=nv12"
             .into(),
     );

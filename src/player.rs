@@ -123,7 +123,7 @@ fn ffmpeg_video_cmd(ffmpeg: &Path, path: &Path, start: f64) -> Command {
         "-sn",
         "-dn",
         "-vf",
-        "scale=960:540:flags=fast_bilinear",
+        "scale=960:540:flags=area",
         "-pix_fmt",
         "rgba",
         "-r",

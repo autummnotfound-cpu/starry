@@ -9,7 +9,7 @@ on:
       tag:
         description: "Existing release tag to attach the Linux tarball to"
         required: false
-        default: "v1.7.1"
+        default: "v1.7.2"
 
 permissions:
   contents: write

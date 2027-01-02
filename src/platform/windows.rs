@@ -990,7 +990,7 @@ out_color_range=studio:color_profile=bt709,hwdownload,format=nv12"
     }
     format!(
         "ddagrab=output_idx={monitor}:framerate=60:draw_mouse=1,hwdownload,format=bgra,\
-scale=1920:1080:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
+scale=1920:1080:flags=bicubic:force_original_aspect_ratio=decrease,\
 pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,format=nv12"
     )
 }
